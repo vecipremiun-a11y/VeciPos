@@ -19,6 +19,9 @@ export const APP_PRICES = {
     etiquetas: { CLP: 5000, USD: 5 },
     delivery: { CLP: 10000, USD: 10 },
     ia: { CLP: 9500, USD: 10 },
+    // Faltaba: sin esto, el panel de admin no podía ponerla en Prueba, Precio ni
+    // Gratis, y el cliente no podía pagarla al terminar la prueba (1-dic-2026).
+    publicidad: { CLP: 7990, USD: 8 },
 };
 
 export function normalizePlan(p) {

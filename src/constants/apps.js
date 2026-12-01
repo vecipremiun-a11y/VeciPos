@@ -89,7 +89,7 @@ export const ALL_APPS = [
     },
     // Publicidad con IA: como el Asistente, gasta plata real por uso (cada fondo
     // generado), así que el gate de verdad es server-side (api/ai/publicidad.js).
-    // Precio PROVISORIO hasta confirmarlo con Kevin.
+    // 7.990 al mes con 200 imágenes (Kevin, 25-oct-2026).
     {
         key: 'publicidad',
         name: 'Publicidad IA',
