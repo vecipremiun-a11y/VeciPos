@@ -63,12 +63,4 @@ export function limpiarParaIA(valor, quitados = new Set()) {
     return { datos: valor, quitados };
 }
 
-// Reportes que no se exponen enteros, porque el reporte ENTERO es el problema:
-// son las pantallas de Configuración. Ahí no hay una columna que filtrar — el
-// contenido completo son credenciales, certificados y parámetros de conexión.
-export const REPORTES_VEDADOS = new Set([
-    'siiConfigPos', 'receiptConfig', 'companyPreventaInfo',
-    'latestDteByType', 'dteMapBySales', 'dteForSale', 'dtesList',
-]);
-
 export { esBloqueado };

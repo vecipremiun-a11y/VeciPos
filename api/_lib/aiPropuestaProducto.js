@@ -45,7 +45,7 @@ export async function proponerCambiosProducto(turso, companyId, cambios = {}) {
     if (!productoId) return { error: 'Falta el producto. Buscalo con productoBuscar y usá su id.' };
 
     const r = await turso.execute({
-        sql: `SELECT id, name, category, cost, price, tax_rate, is_offer, offer_price,
+        sql: `SELECT id, name, sku, category, cost, price, tax_rate, is_offer, offer_price,
                      price_ranges, unit, supplier
               FROM products WHERE id = ? AND company_id = ?`,
         args: [productoId, companyId],
@@ -201,14 +201,28 @@ export async function proponerCambiosProducto(turso, companyId, cambios = {}) {
         ));
     }
 
+    // Solo lo que cambió: lo demás no viaja, para no pisar lo que otro haya tocado.
+    const cambios_ficha = {};
+    if (categoriaFinal !== p.category) cambios_ficha.category = categoriaFinal;
+    if (costoFinal !== costoAntes) cambios_ficha.cost = costoFinal;
+    if (precioFinal !== precioAntes) cambios_ficha.price = precioFinal;
+    if (ivaFinal !== ivaAntes) cambios_ficha.tax_rate = ivaFinal;
+    if (escalaFinal !== escala) cambios_ficha.price_ranges = escalaFinal;
+    if (enOferta !== (Number(p.is_offer) === 1) || precioOferta !== (Number(p.offer_price) || 0)) {
+        Object.assign(cambios_ficha, { is_offer: enOferta, offer_price: precioOferta, offer_until: null, offer_units_limit: null });
+    }
+
     const cambian = campos.filter(c => c.cambia);
     if (!cambian.length) return { error: 'Con esos valores el producto queda igual que ahora. ¿Qué querés cambiar?' };
 
     return {
         propuesta: {
             tipo: 'cambio_producto',
+            permiso: 'products.edit',
             productoId: Number(p.id),
             producto: p.name,
+            sku: p.sku,
+            datos: cambios_ficha,
             campos: cambian,
             // Lo que va a la escritura, ya resuelto.
             valores: {

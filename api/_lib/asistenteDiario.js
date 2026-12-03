@@ -19,6 +19,7 @@ import { formatCurrency } from '../../src/utils/formatCurrency.js';
 import { margenDesdePrecio } from '../../src/lib/impuestosProducto.js';
 import { obligacionesPendientes } from './financeActions.js';
 import { esDuenoOAdmin, tieneAppIA } from './aiGuards.js';
+import { revisarAbono } from './asistenteAcciones.js';
 
 const TZ_DEFECTO = 'America/Santiago';
 const VENTANA = 28;        // días de historia para comparar
@@ -663,4 +664,4 @@ async function hoy(turso, companyId, session, { forzar = false } = {}) {
     return { success: true, dia, hallazgos, resumen: null, revisado, guardada: guardada !== undefined };
 }
 
-export const asistenteActions = { hoy };
+export const asistenteActions = { hoy, revisarAbono };

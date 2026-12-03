@@ -4,22 +4,30 @@ import { useStore } from '../store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import { hayConexion, alCambiarConexion } from '../lib/conectividad';
 import { hayDictado, iniciarDictado, achicarImagen } from '../lib/dictado';
-import { dataApiCall } from '../lib/dataApi';
-import { formatCurrency } from '../utils/formatCurrency';
+import { ejecutarPropuesta, respuestaCorta } from '../lib/asistenteEjecutar';
 
 // Asistente IA: preguntarle al negocio en castellano.
 //
 // La pantalla es deliberadamente tonta. Toda la lógica que importa —licencia,
-// cupo, ritmo, qué reportes se pueden consultar— vive en el servidor
+// cupo, ritmo, qué se puede consultar y preparar— vive en el servidor
 // (api/ai/consultar.js), porque acá controla gasto real y el navegador no es
 // una fuente confiable para eso.
 
 const SUGERENCIAS = [
     '¿Cuánto vendí hoy?',
-    '¿Qué productos no se están moviendo?',
-    '¿Cuál vendedora rindió más este mes?',
+    '¿Quiénes trabajan hoy?',
+    '¿Qué tengo que pagar esta semana?',
     '¿Qué se me está por acabar?',
+    'Crear un producto',
+    'Hacer un pedido a un proveedor',
 ];
+
+// Cuántos mensajes anteriores se mandan: con 6 se perdía a mitad de un pedido.
+const MAX_HISTORIAL = 16;
+
+// La IA marca lo importante entre **asteriscos**. Solo eso: nada de HTML suyo.
+const conNegrita = (texto) => String(texto).split(/\*\*(.+?)\*\*/g)
+    .map((parte, i) => (i % 2 ? <strong key={i}>{parte}</strong> : parte));
 
 const Asistente = () => {
     const { activeCompanyId, currentCurrency } = useStore(useShallow(s => ({
@@ -110,46 +118,49 @@ const Asistente = () => {
     }, [mensajes, pensando]);
 
 
-    // Acá SÍ se escribe, y solo desde un clic de la persona. Va por la acción
-    // normal del sistema (productPriceUpdate), que toca precio y costo y nada
-    // más: no puede pisar categoría, proveedor ni los otros 19 campos.
+    // Acá SÍ se hace, y solo porque la persona confirmó: con el botón o con un "sí".
+    // Va por la misma función que usa cada pantalla (ver asistenteEjecutar.js).
     const aplicarPropuesta = async () => {
         if (!propuesta || aplicando) return;
         setAplicando(true);
         try {
-            const r = await dataApiCall('productPriceUpdate', {
-                companyId: activeCompanyId,
-                id: propuesta.productoId,
-                valores: propuesta.valores,
-            });
-            if (r?.success) {
-                setMensajes(m => [...m, {
-                    rol: 'ia',
-                    texto: `Listo: ${r.producto} quedó actualizado.`,
-                }]);
-                setPropuesta(null);
-            } else {
-                setMensajes(m => [...m, { rol: 'error', texto: r?.error || 'No se pudo aplicar el cambio.' }]);
-            }
-        } catch (e) {
-            setMensajes(m => [...m, { rol: 'error', texto: 'No se pudo aplicar: ' + e.message }]);
+            const r = await ejecutarPropuesta(propuesta);
+            setMensajes(m => [...m, r.success
+                ? { rol: 'ia', texto: r.texto }
+                : { rol: 'error', texto: r.error }]);
+            if (!r.reintentar) setPropuesta(null);
         } finally {
             setAplicando(false);
         }
+    };
+
+    const cancelarPropuesta = () => {
+        setPropuesta(null);
+        setMensajes(m => [...m, { rol: 'ia', texto: 'Listo, no hice nada.' }]);
     };
 
     const preguntar = async (pregunta) => {
         const q = (pregunta ?? texto).trim();
         // Con foto adjunta se puede mandar sin escribir nada: se asume que la
         // pregunta es sobre la imagen.
-        if ((!q && !imagen) || pensando) return;
+        if ((!q && !imagen) || pensando || aplicando) return;
+
+        // Con una propuesta en pantalla, un "sí" o un "no" a secas la resuelve acá
+        // mismo. Cualquier otra respuesta va a la IA, que la corrige.
+        const corta = propuesta && !imagen ? respuestaCorta(q) : null;
+        if (corta) {
+            setTexto('');
+            setMensajes(m => [...m, { rol: 'user', texto: q }]);
+            if (corta === 'si') aplicarPropuesta(); else cancelarPropuesta();
+            return;
+        }
+
         const consulta = q || '¿Qué ves en esta imagen?';
         const foto = imagen;
 
         if (dictando) cortarDictado.current?.();
         setTexto('');
         setImagen(null);
-        setPropuesta(null);
         setMensajes(m => [...m, { rol: 'user', texto: consulta, imagen: foto?.dataUrl }]);
         setPensando(true);
 
@@ -163,12 +174,19 @@ const Asistente = () => {
                     pregunta: consulta,
                     imagen: foto?.dataUrl || null,
                     currency: currentCurrency,
-                    // Memoria corta: solo lo necesario para repreguntar ("¿y ayer?")
-                    // sin inflar el prompt de cada consulta.
-                    historial: mensajes.slice(-6).map(m => ({
-                        role: m.rol === 'user' ? 'user' : 'assistant',
-                        content: m.texto,
-                    })),
+                    // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
+                    // no perderse a mitad de un pedido. Si había una propuesta sin
+                    // confirmar, va también: "sí, pero a $1.500" se refiere a esa.
+                    historial: [
+                        ...mensajes.slice(-MAX_HISTORIAL).map(m => ({
+                            role: m.rol === 'user' ? 'user' : 'assistant',
+                            content: m.texto,
+                        })),
+                        ...(propuesta ? [{
+                            role: 'assistant',
+                            content: `[Propuesta en pantalla, SIN confirmar. La persona no la confirmó: si pide un cambio, prepárala de nuevo. ${JSON.stringify({ tipo: propuesta.tipo, filas: propuesta.filas || propuesta.campos, items: propuesta.items }).slice(0, 2500)}]`,
+                        }] : []),
+                    ],
                 }),
             });
             const data = await r.json();
@@ -187,9 +205,9 @@ const Asistente = () => {
                     texto: data.respuesta,
                     reportes: data.reportes || [],
                 }]);
-                // El modelo propone; el cambio lo confirma la persona en la
-                // tarjeta de abajo. Nada se escribió todavía.
-                if (data.propuesta) setPropuesta(data.propuesta);
+                // El modelo propone; lo confirma la persona en la tarjeta de abajo.
+                // Nada se hizo todavía.
+                setPropuesta(data.propuesta || null);
             }
         } catch (e) {
             setMensajes(m => [...m, { rol: 'error', texto: 'No se pudo conectar: ' + e.message }]);
@@ -233,7 +251,7 @@ const Asistente = () => {
                 {mensajes.length === 0 && (
                     <div className="text-center py-8 space-y-4">
                         <p className="text-sm text-[var(--color-text-muted)]">
-                            Preguntale a tu negocio lo que quieras saber.
+                            Pregúntame lo que quieras de tu negocio, o pídeme que haga algo.
                         </p>
                         <div className="flex flex-wrap gap-2 justify-center">
                             {SUGERENCIAS.map(s => (
@@ -266,7 +284,7 @@ const Asistente = () => {
                                     className="mb-2 rounded-lg max-h-56 w-auto"
                                 />
                             )}
-                            {m.texto}
+                            {m.rol === 'ia' ? conNegrita(m.texto) : m.texto}
                             {m.reportes?.length > 0 && (
                                 <div className="mt-2 pt-2 border-t border-[var(--glass-border)] text-[11px] text-[var(--color-text-muted)]">
                                     Consultó: {m.reportes.join(', ')}
@@ -291,33 +309,63 @@ const Asistente = () => {
                 pegada al campo de escritura, para que no se pierda entre los
                 mensajes: es lo único de esta pantalla que modifica datos. */}
             {propuesta && (
-                <div className="mt-3 rounded-xl border border-[var(--color-primary)]/50 bg-[var(--color-primary)]/10 p-3 space-y-3">
+                <div
+                    data-prueba="propuesta"
+                    className={`mt-3 rounded-xl border p-3 space-y-3 max-h-[55vh] overflow-y-auto ${propuesta.peligro
+                        ? 'border-red-500/50 bg-red-500/10' : 'border-[var(--color-primary)]/50 bg-[var(--color-primary)]/10'}`}
+                >
                     <div>
-                        <p className="text-sm font-bold text-[var(--color-text)] break-words">{propuesta.producto}</p>
-                        <p className="text-[11px] text-[var(--color-text-muted)]">Así va a quedar si confirmás:</p>
+                        <p className="text-sm font-bold text-[var(--color-text)] break-words">{propuesta.titulo || propuesta.producto}</p>
+                        <p className="text-[11px] text-[var(--color-text-muted)]">
+                            {propuesta.campos ? 'Así va a quedar si confirmas:' : 'Revisa antes de confirmar:'}
+                        </p>
                     </div>
 
-                    {/* Todos los campos que se mueven, no solo los pedidos: los que
-                        cambian por consecuencia van marcados para que no sorprendan. */}
-                    <div className="rounded-lg overflow-hidden border border-[var(--glass-border)]">
-                        {(propuesta.campos || []).map((c, i) => (
-                            <div key={i} className={`flex items-baseline gap-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
-                                <span className="w-28 shrink-0 text-[var(--color-text-muted)]">{c.campo}</span>
-                                <span className="line-through text-[var(--color-text-muted)]">{String(c.antes)}</span>
-                                <span className="text-[var(--color-text-muted)]">→</span>
-                                <span className="font-bold text-[var(--color-text)]">{String(c.ahora)}</span>
-                                {c.motivo === 'consecuencia' && (
-                                    <span className="ml-auto shrink-0 text-[10px] text-amber-400">se ajusta solo</span>
-                                )}
-                            </div>
-                        ))}
-                    </div>
+                    {/* Cambio de un producto: todos los campos que se mueven, no solo los
+                        pedidos. Los que cambian por consecuencia van marcados. */}
+                    {propuesta.campos && (
+                        <div className="rounded-lg overflow-hidden border border-[var(--glass-border)]">
+                            {propuesta.campos.map((c, i) => (
+                                <div key={i} className={`flex flex-wrap items-baseline gap-x-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
+                                    <span className="w-28 shrink-0 text-[var(--color-text-muted)]">{c.campo}</span>
+                                    <span className="line-through text-[var(--color-text-muted)]">{String(c.antes)}</span>
+                                    <span className="text-[var(--color-text-muted)]">→</span>
+                                    <span className="font-bold text-[var(--color-text)]">{String(c.ahora)}</span>
+                                    {c.motivo === 'consecuencia' && (
+                                        <span className="ml-auto shrink-0 text-[10px] text-amber-400">se ajusta solo</span>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {propuesta.filas && (
+                        <div className="rounded-lg overflow-hidden border border-[var(--glass-border)]">
+                            {propuesta.filas.map(([k, v], i) => (
+                                <div key={k} className={`flex items-baseline gap-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
+                                    <span className="w-28 shrink-0 text-[var(--color-text-muted)]">{k}</span>
+                                    <span className="font-bold text-[var(--color-text)] break-words min-w-0">{v}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+
+                    {propuesta.items?.length > 0 && (
+                        <div className="rounded-lg overflow-hidden border border-[var(--glass-border)]">
+                            {propuesta.items.map((it, i) => (
+                                <div key={i} className={`flex items-baseline gap-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
+                                    <span className="flex-1 min-w-0 break-words text-[var(--color-text)]">{it.nombre}</span>
+                                    <span className="shrink-0 text-[var(--color-text-muted)]">{it.cantidad} × {it.costo}</span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
 
                     {(propuesta.avisos || []).length > 0 && (
                         <div className="space-y-1">
-                            {propuesta.avisos.map((a, i) => (
-                                <p key={i} className="flex items-start gap-1.5 text-[11px] text-amber-300">
-                                    <AlertTriangle size={12} className="mt-0.5 shrink-0" />{a}
+                            {propuesta.avisos.map((av, i) => (
+                                <p key={i} className="flex items-start gap-1.5 text-[11px] text-amber-400">
+                                    <AlertTriangle size={12} className="mt-0.5 shrink-0" />{av}
                                 </p>
                             ))}
                         </div>
@@ -326,15 +374,16 @@ const Asistente = () => {
                     <div className="flex gap-2">
                         <button
                             onClick={aplicarPropuesta}
-                            disabled={aplicando}
-                            className="flex-1 bg-[var(--color-primary)] text-[var(--color-on-primary)] font-bold rounded-lg py-2 text-sm hover:opacity-90 transition-opacity disabled:opacity-50"
+                            disabled={aplicando || pensando}
+                            className={`flex-1 min-h-11 font-bold rounded-lg py-2 text-sm hover:opacity-90 transition-opacity disabled:opacity-50 ${propuesta.peligro
+                                ? 'bg-red-600 text-white' : 'bg-[var(--color-primary)] text-[var(--color-on-primary)]'}`}
                         >
-                            {aplicando ? 'Aplicando…' : 'Aplicar los cambios'}
+                            {aplicando ? 'Un momento…' : propuesta.boton || 'Aplicar los cambios'}
                         </button>
                         <button
-                            onClick={() => setPropuesta(null)}
+                            onClick={cancelarPropuesta}
                             disabled={aplicando}
-                            className="px-4 rounded-lg border border-[var(--glass-border)] text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text)] transition-colors disabled:opacity-50"
+                            className="min-h-11 px-4 rounded-lg border border-[var(--glass-border)] text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text)] transition-colors disabled:opacity-50"
                         >
                             Cancelar
                         </button>
@@ -425,9 +474,10 @@ const Asistente = () => {
                         }}
                         placeholder={
                             !online ? 'Sin conexión'
-                                : dictando ? 'Escuchando… hablá tranquilo'
-                                    : imagen ? 'Preguntá algo sobre la imagen (o enviá sin texto)'
-                                        : 'Escribí tu pregunta…'
+                                : dictando ? 'Escuchando… habla tranquilo'
+                                    : imagen ? 'Pregunta algo sobre la imagen (o envía sin texto)'
+                                        : propuesta ? 'Responde sí o no, o dime qué cambiar'
+                                            : 'Escribe tu pregunta o lo que quieres hacer'
                         }
                         disabled={pensando || !online}
                         className="flex-1 min-w-0 resize-none overflow-hidden bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-xl px-4 py-2.5 text-sm leading-relaxed text-[var(--color-text)] focus:outline-none focus:border-[var(--color-primary)] disabled:opacity-50"

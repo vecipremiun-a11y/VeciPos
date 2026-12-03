@@ -74,3 +74,56 @@ Ninguna consulta recorre una tabla entera ni lee `sales` más allá de los créd
 ## Rollback
 
 Revertir el commit. La tabla `assistant_daily` queda sin usar.
+
+---
+
+# Súper asistente — Fase 1b: que conteste bien y que haga cosas
+
+**Fecha:** 2-dic-2026 · **Estado:** hecho en local, sin subir · **Migración:** ninguna nueva
+
+## Qué pidió Kevin
+
+Corregir las respuestas malas, acceso a casi toda la información desde que empezó la empresa, y que haga los procesos conversando: crear y borrar productos, pedidos, pasar a compra, ingresar la compra y registrar pagos de clientes, siempre con un «¿estás seguro?».
+
+## Fallas que tenía
+
+| Falla | Causa |
+|---|---|
+| «¿Cuánto vendí hoy?» mal | Mandaba las boletas enteras y se cortaban a los 24.000 caracteres: con 120, la IA veía 28 |
+| Cajas, mermas, devoluciones o ajustes de un día: nada | Comparaba una fecha suelta con una marca de tiempo en UTC |
+| Asistencia siempre en cero | Buscaba `in`/`out`; se guarda `entry`/`exit` |
+| Se perdía | Veía 6 mensajes; ahora 16 (y la propuesta pendiente) |
+| El cambio de precio no llegaba a la tienda ni al POS | Usaba una acción propia; ahora va por la edición normal, solo con lo que cambió |
+
+## Cómo quedó
+
+- **`api/_lib/asistenteConsultas.js`**: una herramienta, 47 temas (ventas, utilidad, boletas, cajas, compras, gastos, personal, encargos, documentos, auditoría…) con período, agrupación y filtros. El modelo no escribe SQL; los totales los suma la base; el día es el de la empresa, con cambio de hora.
+- **`api/_lib/asistenteAcciones.js`**: PREPARA. Valida, pide lo que falta y arma la propuesta. No escribe.
+- **`src/lib/asistenteEjecutar.js`**: ejecuta lo confirmado con las MISMAS funciones de las pantallas (`addProduct`, `addPurchase`, `registerClientPayment`…). No toca venta, SII, impresión ni sync offline.
+- **Confirmación:** botón, o un «sí» corto en el chat (no gasta consulta). «Sí, pero…» va a la IA.
+- **Permisos:** los mismos de cada pantalla, en el servidor y en la pantalla.
+- **Control del mensaje:** si la IA nombra un número de 100 o más que no está en la propuesta, se le hace corregir; si insiste, se muestra un texto fijo. Nació de una prueba real: dijo $1.600 y la propuesta llevaba $1.500.
+- **Abonos:** el reparto se recalcula al confirmar; si la deuda cambió, no se registra.
+- **Compras:** llevan clave propia (no se duplican) y se rechaza una factura ya ingresada del mismo proveedor.
+
+## Pruebas
+
+- `test-asistente-consultas.mjs`: los 47 temas, 1.561 formas de pedirlos, con dos empresas: sin errores, sin fugas y sin datos vedados; cifras y horas exactas.
+- `test-asistente-acciones.mjs`: preparar no escribe; permisos; confirmar deja lo mismo que la pantalla.
+- La pantalla en Chrome (PC y celular), 27 comprobaciones.
+- La IA real contra una base local: 22 mensajes. Todas las cifras revisadas a mano calzaron.
+
+## Costo
+
+12.000 a 14.000 tokens de entrada por consulta (82-90% en caché): US$ 0,0008 a 0,0010. Las 2.000 del mes: unos US$ 2.
+
+## Límites
+
+- Utilidad por producto: sale de `product_daily_profit`. Si a una empresa se le limpió, llega hasta donde haya (el asistente dice desde qué día). `detalle_boletas` tiene la historia completa.
+- `productos` agrupado (valor del inventario) recorre las fichas con su foto: 0,4 s en local con 4.360. En producción no está medido; corta a los 25 s. Un índice lo baja a 0,02 s, pero encarece cada descuento de stock de una venta: se descartó.
+- No crea categorías, no borra compras, no vende ni anula boletas.
+- La IA puede elegir mal el tema; las cifras que recibe son exactas.
+
+## Rollback
+
+Revertir el commit. No hay cambios de esquema.
