@@ -78,7 +78,7 @@ const tomorrowUtc = () => formatDate(new Date(Date.now() + 86400000));
 // push y migrate-all, o en desarrollo. Sin ellos, Administración sigue igual.
 const missingFunds = (error) => /no such table|no such column/i.test(String(error?.message || ''));
 
-async function loadFunds(turso, companyId) {
+export async function loadFunds(turso, companyId) {
     try {
         const res = await turso.execute({
             sql: `SELECT f.id, f.name, f.active,
@@ -115,6 +115,73 @@ function periodKeysBetween(start, end) {
         cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
     }
     return keys;
+}
+
+// Lo que muestra Vencimientos. Lo usan la pantalla y la revisión diaria del
+// asistente: una sola regla de qué cuenta sigue por pagar.
+const SQL_GASTOS_PENDIENTES = `SELECT e.id, e.description, e.supplier, e.amount, e.recurring_expense_id,
+                         c.name category_name, COALESCE(e.due_date, e.expense_date) due_date
+                  FROM business_expenses e
+                  LEFT JOIN expense_categories c ON c.id = e.category_id
+                  WHERE e.company_id = ? AND e.status = 'pending'
+                  ORDER BY due_date ASC LIMIT 100`;
+const SQL_PAGOS_VINCULADOS = `SELECT recurring_expense_id, period_key FROM business_expenses
+                  WHERE company_id = ? AND recurring_expense_id IS NOT NULL
+                    AND status != 'cancelled' AND period_key BETWEEN ? AND ?`;
+
+function armarObligaciones({ recurring, pending, linkedPayments, firstOpenPeriod, periodKey }) {
+    const linked = new Set(linkedPayments.map(row => `${row.recurring_expense_id}:${row.period_key}`));
+    const obligations = pending.map(row => ({
+        kind: 'expense',
+        id: row.id,
+        description: row.description,
+        supplier: row.supplier,
+        amount: asNumber(row.amount),
+        categoryName: row.category_name,
+        dueDate: dateOnly(row.due_date),
+        recurringExpenseId: row.recurring_expense_id,
+    }));
+    for (const template of recurring) {
+        if (Number(template.active) !== 1) continue;
+        // Un recurrente sin pagar sigue en Vencimientos hasta 3 meses atrás.
+        // Nunca desde antes de que empiece ni de que se anotara en el sistema:
+        // esos meses se pagaron por fuera.
+        const from = [firstOpenPeriod, dateOnly(template.start_date).slice(0, 7), dateOnly(template.created_at).slice(0, 7)]
+            .filter(key => /^\d{4}-\d{2}$/.test(key))
+            .sort()
+            .at(-1);
+        for (let key = from; key <= periodKey; key = shiftPeriod(key, 1)) {
+            if (template.end_date && dateOnly(template.end_date) < `${key}-01`) break;
+            if (linked.has(`${template.id}:${key}`)) continue;
+            obligations.push({
+                kind: 'recurring',
+                templateId: template.id,
+                description: template.description,
+                supplier: template.supplier,
+                amount: asNumber(template.amount),
+                categoryName: template.category_name,
+                dueDate: clampDueDay(key, template.due_day),
+                periodKey: key,
+            });
+        }
+    }
+    obligations.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    return obligations;
+}
+
+/** Todo lo que sigue por pagar al mes de `hoy` (AAAA-MM-DD), por vencimiento. */
+export async function obligacionesPendientes(turso, companyId, hoy) {
+    const periodKey = dateOnly(hoy).slice(0, 7);
+    const firstOpenPeriod = shiftPeriod(periodKey, -UNPAID_MONTHS_BACK);
+    const [recurring, pending, linkedPayments] = await turso.batch([
+        { sql: 'SELECT * FROM recurring_expenses WHERE company_id = ? AND active = 1', args: [companyId] },
+        { sql: SQL_GASTOS_PENDIENTES, args: [companyId] },
+        { sql: SQL_PAGOS_VINCULADOS, args: [companyId, firstOpenPeriod, periodKey] },
+    ], 'read');
+    return armarObligaciones({
+        recurring: recurring.rows, pending: pending.rows, linkedPayments: linkedPayments.rows,
+        firstOpenPeriod, periodKey,
+    });
 }
 
 async function seedCategories(turso, companyId) {
@@ -352,20 +419,13 @@ async function financeBootstrap(turso, companyId, session, { startDate, endDate 
         }),
         // Obligaciones: todo gasto pendiente, ordenado por vencimiento
         turso.execute({
-            sql: `SELECT e.id, e.description, e.supplier, e.amount, e.recurring_expense_id,
-                         c.name category_name, COALESCE(e.due_date, e.expense_date) due_date
-                  FROM business_expenses e
-                  LEFT JOIN expense_categories c ON c.id = e.category_id
-                  WHERE e.company_id = ? AND e.status = 'pending'
-                  ORDER BY due_date ASC LIMIT 100`,
+            sql: SQL_GASTOS_PENDIENTES,
             args: [companyId],
         }),
         // Pagos recurrentes ya vinculados al mes y a los anteriores que todavía
         // se muestran (para detectar plantillas sin pagar)
         turso.execute({
-            sql: `SELECT recurring_expense_id, period_key FROM business_expenses
-                  WHERE company_id = ? AND recurring_expense_id IS NOT NULL
-                    AND status != 'cancelled' AND period_key BETWEEN ? AND ?`,
+            sql: SQL_PAGOS_VINCULADOS,
             args: [companyId, firstOpenPeriod, periodKey],
         }),
         loadFunds(turso, companyId),
@@ -386,42 +446,10 @@ async function financeBootstrap(turso, companyId, session, { startDate, endDate 
     }
     dailySeries.sort((a, b) => a.day.localeCompare(b.day));
 
-    const linked = new Set(linkedPayments.rows.map(row => `${row.recurring_expense_id}:${row.period_key}`));
-    const obligations = pendingExpenses.rows.map(row => ({
-        kind: 'expense',
-        id: row.id,
-        description: row.description,
-        supplier: row.supplier,
-        amount: asNumber(row.amount),
-        categoryName: row.category_name,
-        dueDate: dateOnly(row.due_date),
-        recurringExpenseId: row.recurring_expense_id,
-    }));
-    for (const template of recurring.rows) {
-        if (Number(template.active) !== 1) continue;
-        // Un recurrente sin pagar sigue en Vencimientos hasta 3 meses atrás.
-        // Nunca desde antes de que empiece ni de que se anotara en el sistema:
-        // esos meses se pagaron por fuera.
-        const from = [firstOpenPeriod, dateOnly(template.start_date).slice(0, 7), dateOnly(template.created_at).slice(0, 7)]
-            .filter(key => /^\d{4}-\d{2}$/.test(key))
-            .sort()
-            .at(-1);
-        for (let key = from; key <= periodKey; key = shiftPeriod(key, 1)) {
-            if (template.end_date && dateOnly(template.end_date) < `${key}-01`) break;
-            if (linked.has(`${template.id}:${key}`)) continue;
-            obligations.push({
-                kind: 'recurring',
-                templateId: template.id,
-                description: template.description,
-                supplier: template.supplier,
-                amount: asNumber(template.amount),
-                categoryName: template.category_name,
-                dueDate: clampDueDay(key, template.due_day),
-                periodKey: key,
-            });
-        }
-    }
-    obligations.sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+    const obligations = armarObligaciones({
+        recurring: recurring.rows, pending: pendingExpenses.rows, linkedPayments: linkedPayments.rows,
+        firstOpenPeriod, periodKey,
+    });
 
     return {
         success: true,

@@ -9,6 +9,7 @@ import { es } from 'date-fns/locale';
 import { formatInCompanyTime } from '../lib/dateHelpers';
 import { formatCurrency } from '../utils/formatCurrency';
 import CriticalAlertsModal from '../components/CriticalAlertsModal';
+import AsistenteHoy from '../components/AsistenteHoy';
 import { createSmartInterval } from '../lib/smartPolling';
 
 
@@ -159,6 +160,9 @@ const Dashboard = () => {
             })()}
 
             <SubscriptionBanner />
+
+            {/* Asistente IA: la revisión diaria (dueño y administradores con la App). */}
+            <AsistenteHoy />
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 md:gap-6">
                 {/* Ventas Hoy */}

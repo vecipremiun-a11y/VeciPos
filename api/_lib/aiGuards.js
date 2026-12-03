@@ -18,7 +18,10 @@ export const TOPE_POR_MIN = 10;     // nadie escribe 10 preguntas en un minuto
 // Una foto de factura consume bastante más que una pregunta de texto. Si ambas
 // contaran 1, el cupo mediría clics en vez de gasto, que es lo que hay que
 // limitar. Se revisa con datos reales cuando la Fase 2 esté andando.
-export const CREDITOS = { consulta: 1, foto: 3 };
+//
+// El resumen del día no lo pide el cliente: lo escribe el sistema. Se registra
+// (para ver el costo real) pero no descuenta de sus 2.000 consultas.
+export const CREDITOS = { consulta: 1, foto: 3, resumen: 0 };
 
 /**
  * El mes en horario chileno, como 'YYYY-MM'.
@@ -79,7 +82,7 @@ export async function ritmoExcedido(turso, companyId) {
 const ROLES_SIEMPRE = new Set(['owner', 'super_admin', 'Administrador']);
 const PERMISO_IA = 'ai.use';
 
-export async function puedeUsarIA(turso, userId, companyId) {
+async function rolesDe(turso, userId, companyId) {
     const r = await turso.execute({
         sql: `SELECT uc.role AS rol_empresa, u.role AS rol_global
               FROM user_companies uc
@@ -87,19 +90,34 @@ export async function puedeUsarIA(turso, userId, companyId) {
               WHERE uc.user_id = ? AND uc.company_id = ? LIMIT 1`,
         args: [userId, companyId],
     });
-    const fila = r.rows[0];
+    return r.rows[0] || null;
+}
+
+const esJefe = (fila) => ROLES_SIEMPRE.has(fila.rol_empresa) || ROLES_SIEMPRE.has(fila.rol_global);
+
+/** Dueño o administrador de ESTA empresa. El permiso `ai.use` no alcanza. */
+export async function esDuenoOAdmin(turso, userId, companyId) {
+    const fila = await rolesDe(turso, userId, companyId);
+    return Boolean(fila) && esJefe(fila);
+}
+
+/** ¿Puede hacer esto en ESTA empresa? Misma regla que hasPermission() en la pantalla. */
+export async function tienePermiso(turso, userId, companyId, permiso) {
+    const fila = await rolesDe(turso, userId, companyId);
     if (!fila) return false;
-    if (ROLES_SIEMPRE.has(fila.rol_empresa) || ROLES_SIEMPRE.has(fila.rol_global)) return true;
+    if (esJefe(fila)) return true;
 
     // Se exige granted = 1 explícito: una fila ausente es "no", igual que en el
     // resto del sistema (negar por defecto).
     const p = await turso.execute({
         sql: `SELECT granted FROM role_permissions
               WHERE company_id = ? AND role = ? AND permission = ? LIMIT 1`,
-        args: [companyId, fila.rol_empresa, PERMISO_IA],
+        args: [companyId, fila.rol_empresa, permiso],
     });
     return Number(p.rows[0]?.granted) === 1;
 }
+
+export const puedeUsarIA = (turso, userId, companyId) => tienePermiso(turso, userId, companyId, PERMISO_IA);
 
 /**
  * Candado 2 — licencia. La App tiene que estar activa o en prueba para ESTA

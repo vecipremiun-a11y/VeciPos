@@ -27,6 +27,7 @@ import { appActions } from '../_lib/appActions.js';
 import { presentationActions } from '../_lib/presentationActions.js';
 import { offerActions, guardarReglasOferta } from '../_lib/offerActions.js';
 import { productionActions, guardarProduccionConAviso } from '../_lib/productionActions.js';
+import { asistenteActions } from '../_lib/asistenteDiario.js';
 
 // Endpoint de datos del app normal (Fase 1 · Paso 4).
 // Exige: sesión firmada + que el usuario sea MIEMBRO de la empresa (companyId).
@@ -120,6 +121,13 @@ export default async function handler(req, res) {
             const productionHandler = productionActions[action.slice('production.'.length)];
             if (!productionHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
             return res.status(200).json(await productionHandler(turso, companyId, session, body));
+        }
+
+        // Asistente IA: la revisión diaria del negocio. 'asistente.<clave>'.
+        if (typeof action === 'string' && action.startsWith('asistente.')) {
+            const asistenteHandler = asistenteActions[action.slice('asistente.'.length)];
+            if (!asistenteHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
+            return res.status(200).json(await asistenteHandler(turso, companyId, session, body));
         }
 
         // 3) Despacho por acción (todas ya con companyId validado)
