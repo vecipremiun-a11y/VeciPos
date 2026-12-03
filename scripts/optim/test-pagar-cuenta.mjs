@@ -53,6 +53,9 @@ try {
         description: 'Luz', supplier: 'CGE', amount: 350000, start_date: '2026-01-01', due_day: 9, payment_method: 'Debito',
     } });
     check('crea el recurrente', r.success, r.error);
+    // La prueba vive en noviembre de 2026: sin esto, la cuenta queda anotada el día en
+    // que se corre, y Vencimientos no muestra meses anteriores a que existiera.
+    await db.execute("UPDATE recurring_expenses SET created_at = '2026-11-01T12:00:00Z'");
     const luz = await fila("SELECT * FROM recurring_expenses WHERE description = 'Luz'");
 
     let b = await F.financeBootstrap(db, 'acme', S, mes('2026-11'));
