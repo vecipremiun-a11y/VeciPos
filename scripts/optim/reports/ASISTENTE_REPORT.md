@@ -127,3 +127,88 @@ Corregir las respuestas malas, acceso a casi toda la información desde que empe
 ## Rollback
 
 Revertir el commit. No hay cambios de esquema.
+
+---
+
+# Súper asistente — Fase 2: que se acuerde
+
+**Fecha:** 2-dic-2026 · **Estado:** hecho en local, sin subir · **Migración:** 0043 (sin aplicar)
+
+## Qué pidió Kevin
+
+Un asistente que conozca el negocio y le haga acordar las cosas. Hasta la Fase 1b olvidaba todo al salir de la pantalla.
+
+Dos preguntas quedaron sin respuesta y se decidieron así (avisado a Kevin):
+- La memoria es **de la sucursal**, no de cada usuario.
+- La IA **pregunta antes de anotar**: muestra la tarjeta y guarda con un «sí».
+
+## Cómo quedó
+
+| Parte | De quién es | Cómo se usa |
+|---|---|---|
+| **Memoria del negocio** | De la sucursal. La escriben el dueño o un administrador; la usan todos los que usan el asistente. | «Acuérdate de que Coca-Cola viene los martes». Máximo 50 notas de 280 caracteres. Van en las instrucciones de cada consulta. |
+| **Recordatorios** | De la persona que los pidió. | «Recuérdame el viernes a las 10 pagar la luz», «todos los lunes hacer el pedido». Diario, semanal o mensual. |
+| **Conversaciones** | De la persona; nadie más las ve. | Se guardan solas. Al volver el mismo día sigue la misma; otro día parte una nueva y la anterior queda en la lista. Las 30 últimas. |
+
+- **En el chat**, cuatro herramientas que solo PREPARAN (anotar, olvidarNota, recordar, quitarRecordatorio) y una lectura (misRecordatorios). La tarjeta muestra el día de la semana para revisar la fecha que calculó la IA.
+- **Si la persona cuenta algo que sirve para siempre**, la IA puede ofrecer anotarlo: como mucho una vez por conversación, y nunca si ya dijo que no.
+- **En la pantalla**: cuatro botones arriba (nueva conversación, conversaciones, recordatorios con el número de los de hoy, memoria) y una ventana con tres pestañas. En el teléfono ocupa la pantalla entera.
+- **En el Dashboard**, la tarjeta muestra los recordatorios de hoy y los atrasados, con «Hecho» y «Mañana».
+- **Al marcar uno que se repite**, pasa a la próxima vez. Se cuenta desde el primer día: uno de los lunes pospuesto al martes vuelve el lunes; uno del 31 vuelve el 31 después de febrero.
+- **Sin la 0043** no se rompe nada: no hay memoria, no se guarda y la ventana dice que se activa con la actualización.
+
+## Decisiones técnicas
+
+- **Archivo nuevo** `api/_lib/asistenteMemoria.js`, con las herramientas de la IA y las acciones `asistente.*` de la pantalla.
+- **La conversación se guarda entera cada vez**, de a un envío por vez para que uno viejo no pise a uno nuevo.
+  - Sin las fotos, que pesan megas.
+  - Lo que solo se abrió para mirar no se vuelve a guardar.
+  - Una respuesta que llega después de cambiar de conversación se descarta.
+- **La propuesta sin confirmar no se guarda.** Al volver, los datos pudieron cambiar.
+- **Retomada otro día**, la IA recibe un aviso: lo dicho esos días puede estar desactualizado.
+- **Control del mensaje, ajustado.** Ahora también acepta las cifras que devolvieron las lecturas en esa vuelta, y no mira los años.
+  - Con la IA real, «anótalo, y ¿cuánto pan vendí ayer?» perdía la respuesta detrás del texto fijo.
+  - Una cifra que no sale de ninguna parte sigue saltando.
+- **El despacho** de `asistente.*` usa `hasOwn`.
+
+## Pruebas
+
+- `node scripts/optim/test-asistente-memoria.mjs`, 79 comprobaciones:
+  - las fechas que se repiten;
+  - preparar no escribe;
+  - quién puede escribir la memoria;
+  - que nadie toque lo de otro, ni de otra empresa;
+  - el tope de 30 conversaciones y de 50 notas;
+  - el control del mensaje;
+  - todo sin la 0043.
+- **En el navegador**, con las acciones reales sobre una base local: 44 comprobaciones.
+  - Guardar, volver, recargar, abrir otra, borrar.
+  - Recordatorios y memoria desde el chat y desde la ventana.
+  - La tarjeta del Dashboard.
+  - 360 px sin desborde y botones de 44 px.
+  - Sin la 0043.
+- **La IA real contra una base local, 8 mensajes, todo bien:**
+  - anotó y usó la nota en otra conversación sin consultar;
+  - armó los recordatorios con el día correcto;
+  - listó los pendientes;
+  - marcó uno hecho;
+  - ofreció anotar algo dicho al pasar;
+  - olvidó una nota.
+- **Lo de antes sigue igual:** las pruebas de Fase 1 y 1b, las demás del sistema, eslint y el build.
+
+## Costo y lecturas
+
+- **Tokens:** iguales a la Fase 1b, 12.000 a 14.000 de entrada por consulta, unos US$ 0,0008 a 0,0010.
+  - Las notas se suman al prompt; 50 notas llenas serían unos 3.500 tokens más, casi todos en caché.
+- **Turso:** por consulta, las notas (hasta 50 filas). Por guardado, unas 35 filas, y hay unos dos por pregunta.
+  - Medido a mano, no en producción.
+
+## Límites
+
+- Los recordatorios no suenan con la app cerrada: eso es la Fase 4.
+- La memoria no se ordena ni se agrupa: es una lista. Con 50 llena, hay que borrar para anotar.
+- La conversación guardada no tiene las fotos.
+
+## Rollback
+
+Revertir el commit. Las tablas quedan sin usar.

@@ -28,6 +28,10 @@ import { presentationActions } from '../_lib/presentationActions.js';
 import { offerActions, guardarReglasOferta } from '../_lib/offerActions.js';
 import { productionActions, guardarProduccionConAviso } from '../_lib/productionActions.js';
 import { asistenteActions } from '../_lib/asistenteDiario.js';
+import { memoriaActions } from '../_lib/asistenteMemoria.js';
+
+// La revisión diaria (Fase 1) y la memoria, los recordatorios y las conversaciones (Fase 2).
+const ASISTENTE = { ...asistenteActions, ...memoriaActions };
 
 // Endpoint de datos del app normal (Fase 1 · Paso 4).
 // Exige: sesión firmada + que el usuario sea MIEMBRO de la empresa (companyId).
@@ -123,9 +127,11 @@ export default async function handler(req, res) {
             return res.status(200).json(await productionHandler(turso, companyId, session, body));
         }
 
-        // Asistente IA: la revisión diaria del negocio. 'asistente.<clave>'.
+        // Asistente IA: revisión diaria, memoria, recordatorios y conversaciones. 'asistente.<clave>'.
+        // hasOwn: 'asistente.constructor' no tiene que llegar a Object.
         if (typeof action === 'string' && action.startsWith('asistente.')) {
-            const asistenteHandler = asistenteActions[action.slice('asistente.'.length)];
+            const clave = action.slice('asistente.'.length);
+            const asistenteHandler = Object.hasOwn(ASISTENTE, clave) ? ASISTENTE[clave] : null;
             if (!asistenteHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
             return res.status(200).json(await asistenteHandler(turso, companyId, session, body));
         }

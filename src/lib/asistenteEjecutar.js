@@ -79,7 +79,36 @@ const EJECUTAR = {
         const r = await S().addSupplier(datos);
         return r?.success ? listo(`Listo: ${datos.name} quedó creado como proveedor (proveedor_id ${r.supplier?.id}).`) : fallo(r, 'No se pudo crear el proveedor.');
     },
+
+    // Memoria y recordatorios (Fase 2): no hay pantalla de antes, van directo a su acción.
+    anotar: ({ datos }) => memoria('anotar', { texto: datos.texto },
+        () => 'Listo, lo voy a tener presente. Lo puedes ver o borrar en Memoria.'),
+
+    olvidar_nota: ({ datos }) => memoria('olvidarNota', { id: datos.id }, () => 'Listo, ya no lo tengo anotado.'),
+
+    crear_recordatorio: ({ datos }) => memoria('crearRecordatorio', datos,
+        () => `Listo: te lo recuerdo el ${fechaCorta(datos.dia)}${datos.hora ? ` a las ${datos.hora}` : ''}.`),
+
+    cerrar_recordatorio: ({ datos }) => memoria(datos.hecho ? 'recordatorioHecho' : 'borrarRecordatorio', { id: datos.id },
+        (r) => (!datos.hecho ? 'Listo, recordatorio borrado.'
+            : r.proxima ? `Listo, marcado como hecho. Vuelve a aparecer el ${fechaCorta(r.proxima)}.` : 'Listo, marcado como hecho.')),
 };
+
+/** "viernes 4 de diciembre" de un AAAA-MM-DD, sin que la zona del teléfono lo corra un día. */
+export const fechaCorta = (dia) => new Intl.DateTimeFormat('es-CL', { timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long' })
+    .format(new Date(`${dia}T12:00:00Z`)).replace(',', '');
+
+const ERRORES_MEMORIA = {
+    SIN_TABLA: 'La memoria del asistente se activa con la próxima actualización del sistema.',
+    SIN_ROL: 'No tienes acceso al asistente en esta sucursal.',
+    SIN_APP: 'El Asistente IA no está activo en esta sucursal.',
+};
+
+async function memoria(accion, datos, texto) {
+    const r = await dataApiCall(`asistente.${accion}`, { companyId: S().activeCompanyId, ...datos });
+    if (r?.success) return listo(texto(r));
+    return { success: false, error: ERRORES_MEMORIA[r?.error] || r?.error || 'No se pudo guardar.' };
+}
 
 export async function ejecutarPropuesta(propuesta) {
     const fn = Object.hasOwn(EJECUTAR, propuesta?.tipo) ? EJECUTAR[propuesta.tipo] : null;

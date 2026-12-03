@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Sparkles, RefreshCw, ChevronDown, ChevronUp, ArrowRight, Loader2, MessageCircle } from 'lucide-react';
+import { Sparkles, RefreshCw, ChevronDown, ChevronUp, ArrowRight, Loader2, MessageCircle, Bell, Check, Clock } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../store/useStore';
 import { usePermissions } from '../hooks/usePermissions';
 import { useCompanyFeatures } from '../hooks/useCompanyFeatures';
 import { dataApiCall } from '../lib/dataApi';
 import { formatInCompanyTime } from '../lib/dateHelpers';
+import { fechaCorta } from '../lib/asistenteEjecutar';
 
 // La revisión diaria del Asistente IA, arriba del Dashboard.
 //
@@ -98,6 +99,46 @@ const Aviso = ({ aviso, onIr }) => {
     );
 };
 
+// Los recordatorios de hoy y los atrasados (Fase 2). Se marcan o se pasan a mañana
+// desde acá mismo, sin abrir el asistente.
+const Recordatorios = ({ lista, hoy, onHacer, ocupado }) => (
+    <section className="space-y-2" data-prueba="recordatorios" aria-label="Recordatorios">
+        <h3 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[var(--color-text-muted)]">
+            <Bell size={14} /> Recordatorios
+        </h3>
+        <ul className="space-y-2">
+            {lista.map((r) => (
+                <li key={r.id} className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-bg)] p-3 flex flex-wrap items-center gap-2">
+                    <span className="flex-1 min-w-[10rem]">
+                        <span className="block text-sm font-semibold text-[var(--color-text)] break-words">{r.texto}</span>
+                        <span className={`block text-xs ${r.dia < hoy ? 'text-red-400' : 'text-[var(--color-text-muted)]'}`}>
+                            {r.dia < hoy ? `Era para el ${fechaCorta(r.dia)}` : 'Hoy'}{r.hora ? `, ${r.hora}` : ''}
+                        </span>
+                    </span>
+                    <span className="flex gap-2">
+                        <button
+                            type="button"
+                            onClick={() => onHacer('recordatorioHecho', r.id)}
+                            disabled={ocupado === r.id}
+                            className="min-h-10 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--color-primary)] text-[var(--color-on-primary)] text-xs font-bold disabled:opacity-50"
+                        >
+                            <Check size={14} /> Hecho
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => onHacer('posponerRecordatorio', r.id)}
+                            disabled={ocupado === r.id}
+                            className="min-h-10 px-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--glass-border)] text-xs font-semibold text-[var(--color-text-muted)] hover:text-[var(--color-text)] disabled:opacity-50"
+                        >
+                            <Clock size={14} /> Mañana
+                        </button>
+                    </span>
+                </li>
+            ))}
+        </ul>
+    </section>
+);
+
 const Tarjeta = () => {
     const navigate = useNavigate();
     const { companyId, nombre, zona } = useStore(useShallow((s) => ({
@@ -112,6 +153,8 @@ const Tarjeta = () => {
     const [error, setError] = useState(null);
     const [verTodo, setVerTodo] = useState(false);
     const [oculto, setOculto] = useState(leerOculto);
+    const [recordatorios, setRecordatorios] = useState(null);   // { hoy, lista }
+    const [ocupado, setOcupado] = useState(null);
     const vigente = useRef(companyId);   // si cambia la empresa, se descarta lo que llegue tarde
 
     const mostrar = useCallback((empresa, d) => {
@@ -138,10 +181,18 @@ const Tarjeta = () => {
         }
     }, [mostrar]);
 
+    // Son de cada persona y cambian durante el día: se piden aparte de la revisión,
+    // que es de la empresa y queda guardada.
+    const cargarRecordatorios = useCallback(async (empresa) => {
+        const r = await dataApiCall('asistente.recordatorios', { companyId: empresa, soloHastaHoy: true });
+        if (vigente.current === empresa) setRecordatorios(r?.success && Array.isArray(r.recordatorios) ? { hoy: r.hoy, lista: r.recordatorios } : null);
+    }, []);
+
     const cargar = useCallback(async (empresa, forzar = false) => {
         if (!empresa) return;
         setRevisando(true);
         setError(null);
+        cargarRecordatorios(empresa);
         const r = await dataApiCall('asistente.hoy', { companyId: empresa, forzar });
         if (vigente.current !== empresa) return;
         setRevisando(false);
@@ -151,12 +202,13 @@ const Tarjeta = () => {
         }
         mostrar(empresa, r);
         if (r.guardada && r.resumen == null && r.hallazgos.length > 0) redactar(empresa, r);
-    }, [mostrar, redactar]);
+    }, [mostrar, redactar, cargarRecordatorios]);
 
     useEffect(() => {
         vigente.current = companyId;
         setDatos(ultimo.get(companyId) || null);
         setVerTodo(false);
+        setRecordatorios(null);
         cargar(companyId);
     }, [companyId, cargar]);
 
@@ -171,6 +223,14 @@ const Tarjeta = () => {
         document.addEventListener('visibilitychange', alVolver);
         return () => document.removeEventListener('visibilitychange', alVolver);
     }, [companyId, zona, cargar]);
+
+    const hacerRecordatorio = async (accion, id) => {
+        setOcupado(id);
+        const r = await dataApiCall(`asistente.${accion}`, { companyId, id });
+        setOcupado(null);
+        if (r?.success) setRecordatorios((x) => x && { ...x, lista: x.lista.filter((i) => i.id !== id) });
+        else setError(r?.error || 'No se pudo actualizar el recordatorio.');
+    };
 
     if (!datos) return null;
 
@@ -231,6 +291,10 @@ const Tarjeta = () => {
                                 <Loader2 size={14} className="animate-spin" /> Preparando el resumen…
                             </p>
                         )}
+
+                    {recordatorios?.lista.length > 0 && (
+                        <Recordatorios lista={recordatorios.lista} hoy={recordatorios.hoy} onHacer={hacerRecordatorio} ocupado={ocupado} />
+                    )}
 
                     {hallazgos.length === 0
                         ? <p className="text-sm text-[var(--color-text-muted)]">Todo en orden. No hay nada que avisar por ahora.</p>
