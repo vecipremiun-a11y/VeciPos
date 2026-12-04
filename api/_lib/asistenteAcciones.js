@@ -17,6 +17,8 @@ import { margenDesdePrecio, precioDesdeMargen } from '../../src/lib/impuestosPro
 import { restoDeVenta, estaSaldada } from '../../src/utils/deuda.js';
 import { tienePermiso } from './aiGuards.js';
 import { SIN_TILDES, sinTildes } from './busquedaProductos.js';
+import { resolverLinea, MODO_TOTAL } from '../../src/lib/calculoPedido.js';
+import { cantidadValida } from '../../src/lib/unidades.js';
 
 const UNIDADES = ['Und', 'Kg', 'Caja', 'Lt', 'Mt'];
 const MEDIOS_ABONO = ['Efectivo', 'Tarjeta', 'Transferencia'];
@@ -156,39 +158,140 @@ async function borrarProducto(turso, companyId, session, { productoId }, { plata
 
 // ── Pedidos a proveedor ──────────────────────────────────────────────────
 
-async function crearPedido(turso, companyId, session, p, { plata }) {
-    const faltan = [];
-    const extra = {};
-    const proveedor = p.proveedorId ? await proveedorPorId(turso, companyId, p.proveedorId) : null;
-    if (!proveedor) { faltan.push('proveedor'); extra.opciones = { proveedores: await listaProveedores(turso, companyId) }; }
-    const lineas = Array.isArray(p.productos) ? p.productos : [];
-    if (!lineas.length) faltan.push('productos y cantidades');
-    if (faltan.length) return falta(faltan, extra);
+// Se puede armar de a poco, dictando mientras se compra (Kevin, 4-dic-2026: «estoy
+// comprando y a medida que voy agregando te voy diciendo y me vas armando la lista»).
+// VECI contestaba que no podía: había que darle el pedido entero de una vez, porque la
+// tarjeta no traía los id de los productos y para sumar uno tenía que rehacer la lista
+// sin esos datos. Ahora la pantalla manda la lista que se viene armando
+// (`pedidoEnArmado`) y acá se le suma lo nuevo: el modelo solo dice lo nuevo.
+//
+//   lista 'nueva'     la lista es exactamente lo que viene
+//   lista 'agregar'   se suma a la que hay; el mismo producto suma la cantidad y queda
+//                     con el costo nuevo, igual que la pantalla Pedidos
+//   lista 'corregir'  cambia los productos nombrados (cantidad 0 = sacarlo); el resto queda
+//
+// Cada renglón se cuenta como en la pantalla Pedidos (src/lib/calculoPedido.js): con el
+// costo sin IVA, o con lo que se pagó por todo el renglón, que es el modo «Por caja»:
+// «el saco de 25 kilos me costó $18.000» → 25 kg a $720 el kilo con IVA.
+//
+// Sin proveedor se puede seguir armando; la tarjeta no deja crearlo hasta saberlo.
 
-    const fichas = await productosPorId(turso, companyId, lineas.map((l) => l.productoId));
-    const items = [];
-    for (const l of lineas) {
+const MAX_RENGLONES = 200;
+const LISTAS = ['nueva', 'agregar', 'corregir'];
+const FECHA = /^\d{4}-\d{2}-\d{2}$/;
+const unidadCorta = (u) => (/^und$/i.test(texto(u) || 'Und') ? 'un.' : texto(u).toLowerCase());
+
+/**
+ * La lista que se viene armando, tal como la manda la pantalla. Viene del navegador:
+ * se toman solo id, cantidad, costo e IVA, y el nombre, la unidad y la empresa se
+ * vuelven a leer de la base.
+ */
+export function leerPedidoEnArmado(v) {
+    if (!v || typeof v !== 'object' || !Array.isArray(v.items)) return null;
+    const items = v.items.slice(0, MAX_RENGLONES).map((i) => {
+        const cost = Number(i?.cost);
+        const taxRate = Number(i?.taxRate);
+        const conIva = Number(i?.costWithTax);
+        // El costo con IVA se respeta si calza con el neto (en el modo «Por caja» sale
+        // de lo pagado y es exacto); si no, se recalcula.
+        const costWithTax = conIva > 0 && Math.abs(conIva - cost * (1 + taxRate / 100)) <= Math.max(0.05, conIva * 0.001) ? conIva : cost * (1 + taxRate / 100);
+        return { id: Number(i?.id), quantity: Number(i?.quantity), cost, taxRate, costWithTax };
+    }).filter((i) => i.id > 0 && i.quantity > 0 && i.cost > 0 && Number.isFinite(i.taxRate) && i.taxRate >= 0 && i.taxRate <= 100);
+    return {
+        proveedorId: Number(v.proveedorId) > 0 ? Number(v.proveedorId) : null,
+        llega: FECHA.test(texto(v.llega)) ? texto(v.llega) : null,
+        items,
+    };
+}
+
+async function crearPedido(turso, companyId, session, p, { plata, pedidoEnArmado = null }) {
+    const lista = LISTAS.includes(p.lista) ? p.lista : 'nueva';
+    const previo = lista === 'nueva' ? null : pedidoEnArmado;
+    const nuevas = Array.isArray(p.productos) ? p.productos : [];
+    const proveedorId = p.proveedorId || previo?.proveedorId || null;
+
+    if (!nuevas.length && !previo?.items?.length) {
+        const faltan = [];
+        const extra = {};
+        if (!proveedorId) { faltan.push('proveedor'); extra.opciones = { proveedores: await listaProveedores(turso, companyId) }; }
+        faltan.push('productos y cantidades');
+        return falta(faltan, extra);
+    }
+    const proveedor = proveedorId ? await proveedorPorId(turso, companyId, proveedorId) : null;
+    if (proveedorId && !proveedor) return falta(['proveedor (ese no existe)'], { opciones: { proveedores: await listaProveedores(turso, companyId) } });
+
+    const fichas = await productosPorId(turso, companyId, [...(previo?.items || []).map((i) => i.id), ...nuevas.map((l) => l.productoId)]);
+    const renglones = new Map();
+    const avisos = [];
+    for (const i of previo?.items || []) {
+        const f = fichas.get(i.id);
+        if (!f) { avisos.push(`Un producto de la lista ya no existe (id ${i.id}): se sacó.`); continue; }
+        renglones.set(i.id, { f, cantidad: i.quantity, costo: i.cost, conIva: i.costWithTax, tasa: i.taxRate });
+    }
+    for (const l of nuevas) {
         const f = fichas.get(Number(l.productoId));
         if (!f) return { error: `No existe el producto con id ${l.productoId}. Búscalo con buscarProducto.` };
-        const cantidad = num(l.cantidad);
-        if (!(cantidad > 0)) return falta([`cantidad de "${f.name}"`]);
-        const costo = num(l.costo) ?? Number(f.cost);
-        if (!(costo > 0)) return falta([`costo sin IVA de "${f.name}" (la ficha no lo tiene)`]);
-        const tasa = Number(f.tax_rate) || 0;
-        const conIva = costo * (1 + tasa / 100);
-        items.push({ id: Number(f.id), name: f.name, sku: f.sku, unit: f.unit || 'Und', cost: costo, costWithTax: conIva, quantity: cantidad, taxRate: tasa, total: conIva * cantidad });
+        const id = Number(f.id);
+        const ya = renglones.get(id);
+        if (lista === 'corregir' && num(l.cantidad) === 0) { renglones.delete(id); continue; }
+        const cantidad = cantidadValida(num(l.cantidad) ?? (lista === 'corregir' ? ya?.cantidad : null), f.unit);
+        if (!cantidad) return falta([`cantidad de "${f.name}"`]);
+        const tasa = lista === 'corregir' && ya ? ya.tasa : Number(f.tax_rate) || 0;
+        const pagado = num(l.total);
+        let costo;
+        let conIva;
+        if (pagado > 0) {
+            const r = resolverLinea({ modo: MODO_TOTAL, cantidad, total: pagado, tasa });
+            costo = r.neto;
+            conIva = r.bruto;
+        } else {
+            costo = num(l.costo) ?? (lista === 'corregir' && ya ? ya.costo : null) ?? (Number(f.cost) || null);
+            conIva = lista === 'corregir' && ya && num(l.costo) === null ? ya.conIva : costo * (1 + tasa / 100);
+        }
+        if (!(costo > 0)) return falta([`costo de "${f.name}": lo que se pagó por todo (con IVA) o el costo unitario sin IVA (la ficha no lo tiene)`]);
+        // Como la pantalla Pedidos: el mismo producto suma la cantidad y queda con el costo nuevo.
+        renglones.set(id, { f, cantidad: lista === 'agregar' && ya ? ya.cantidad + cantidad : cantidad, costo, conIva, tasa });
     }
+    if (renglones.size > MAX_RENGLONES) return { error: `Un pedido puede tener hasta ${MAX_RENGLONES} productos.` };
+    if (!renglones.size) return falta(['productos y cantidades (la lista quedó vacía)']);
+
+    const items = [...renglones.values()].map(({ f, cantidad, costo, conIva, tasa }) => ({
+        id: Number(f.id), name: f.name, sku: f.sku, unit: f.unit || 'Und', cost: costo, costWithTax: conIva, quantity: cantidad, taxRate: tasa, total: conIva * cantidad,
+    }));
     const total = items.reduce((s, i) => s + i.total, 0);
-    return propuesta({
-        tipo: 'crear_pedido', titulo: 'Crear pedido a proveedor', boton: 'Crear el pedido',
-        filas: [['Proveedor', proveedor.name], ['Total con IVA', plata(total)], ...(texto(p.llega) ? [['Llega', texto(p.llega)]] : [])],
-        items: items.map((i) => ({ nombre: i.name, cantidad: redondo(i.quantity, 3), costo: plata(i.cost) })),
-        avisos: ['No mueve stock ni plata hasta que se ingrese la compra.'],
-        datos: {
-            supplier_id: Number(proveedor.id), supplier_name: proveedor.name, seller_name: proveedor.seller_name || null,
-            total_amount: total, items, expected_delivery_date: texto(p.llega) || null,
+    const llega = texto(p.llega) || previo?.llega || null;
+    const bloqueada = proveedor ? null : 'Falta el proveedor: dime a quién es el pedido para poder crearlo.';
+    const armando = lista !== 'nueva' || !proveedor;
+    return {
+        propuesta: {
+            tipo: 'crear_pedido', titulo: proveedor ? 'Crear pedido a proveedor' : 'Pedido en armado', boton: 'Crear el pedido',
+            // armando: la pantalla no toma un «no» a secas como «bórralo» (suele ser «nada más»).
+            ...(bloqueada ? { bloqueada } : {}), ...(armando ? { armando: true } : {}),
+            filas: [
+                ['Proveedor', proveedor?.name || 'falta'], ['Productos', String(items.length)], ['Total con IVA', plata(total)], ...(llega ? [['Llega', llega]] : []),
+                // Lo de este mensaje, tal como se dijo: «otro saco a $18.000» con la papa ya en
+                // $36.000. Sin esto el control de cifras rechazaba el mensaje (prueba real, 4-dic).
+                ...(lista !== 'nueva' && nuevas.length ? [[lista === 'agregar' ? 'Recién agregado' : 'Recién cambiado', nuevas.map((l) => {
+                    const f = fichas.get(Number(l.productoId));
+                    if (num(l.cantidad) === 0) return `${f.name}: se saca`;
+                    const q = num(l.cantidad);
+                    return `${f.name}${q ? ` ${redondo(q, 3)} ${unidadCorta(f.unit)}` : ''}${num(l.total) > 0 ? ` por ${plata(l.total)}` : num(l.costo) > 0 ? ` a ${plata(l.costo)} + IVA` : ''}`;
+                }).join('; ')]] : []),
+            ],
+            items: items.map((i) => ({
+                nombre: i.name, cantidad: `${redondo(i.quantity, 3)} ${unidadCorta(i.unit)}`,
+                costo: `${plata(i.cost)}${i.taxRate ? ' + IVA' : ''}`, costo_con_iva: plata(i.costWithTax), total: plata(i.total),
+            })),
+            avisos: ['No mueve stock ni plata hasta que se ingrese la compra.', ...avisos],
+            datos: {
+                supplier_id: proveedor ? Number(proveedor.id) : null, supplier_name: proveedor?.name || null, seller_name: proveedor?.seller_name || null,
+                total_amount: total, items, expected_delivery_date: llega,
+            },
         },
-    });
+        instruccion: armando
+            ? `Lista actualizada en la pantalla, todavía NO se creó nada. Dile en una frase qué quedó anotado y cómo va (productos y total) y pregunta «¿qué más?», con una pregunta abierta: un «sí» lo crearía. Cuando diga que terminó, pregúntale si lo crea.${proveedor ? '' : ' Falta el proveedor: pregúntalo cuando termine de dictar (búscalo en el tema proveedores) y vuelve a llamar con lista "agregar", productos vacío y su proveedorId.'}`
+            : propuesta({}).instruccion,
+    };
 }
 
 async function borrarPedido(turso, companyId, session, { pedidoId }, { plata }) {
@@ -380,6 +483,21 @@ async function crearProveedor(turso, companyId, session, p) {
 
 const MEDIOS_COMPRA = ['Efectivo', 'Transferencia', 'Tarjeta'];
 const nulo = (tipo) => [tipo, 'null'];
+const LINEA_PEDIDO = {
+    type: 'array',
+    description: 'Los productos de este mensaje, uno por renglón.',
+    items: {
+        type: 'object',
+        properties: {
+            productoId: { type: 'number', description: 'id del producto, de buscarProducto' },
+            cantidad: { type: nulo('number'), description: 'En la unidad del producto: kilos si se vende por kilo (2 sacos de 25 kg = 50), unidades si es por unidad (3 cajas de 12 = 36). 0 con lista "corregir" = sacarlo.' },
+            costo: { type: nulo('number'), description: 'Costo unitario SIN IVA, si lo dio así. null = el de la ficha, o el que se calcula con total.' },
+            total: { type: nulo('number'), description: 'Lo que se pagó por todo el renglón, CON IVA: «el saco de 25 kilos me costó $18.000» → 18000. null si dio el costo unitario.' },
+        },
+        required: ['productoId', 'cantidad', 'costo', 'total'],
+        additionalProperties: false,
+    },
+};
 const LINEA = (conVenta) => ({
     type: 'array',
     description: conVenta
@@ -420,8 +538,13 @@ export const ACCIONES = {
     },
     crearPedido: {
         permiso: 'supplier_orders.create', preparar: crearPedido,
-        que: 'PREPARA un pedido a proveedor. El proveedor_id sale del tema proveedores.',
-        params: { proveedorId: { type: nulo('number') }, productos: LINEA(false), llega: { type: nulo('string'), description: 'Fecha de llegada AAAA-MM-DD' } },
+        que: 'PREPARA un pedido a proveedor, también de a poco mientras la persona dicta lo que va comprando. Con lista "agregar" mandas SOLO lo nuevo y se suma a la lista que se viene armando (la tarjeta la muestra entera); "corregir" cambia los productos que nombres (cantidad 0 = sacarlo); "nueva" empieza de cero. Se puede armar sin proveedor y preguntarlo al final. El proveedor_id sale del tema proveedores.',
+        params: {
+            lista: { type: 'string', enum: LISTAS, description: 'nueva = empezar de cero; agregar = sumar a lo que se viene armando; corregir = cambiar lo nombrado' },
+            proveedorId: { type: nulo('number'), description: 'null = el que ya tenía la lista, o ninguno todavía' },
+            productos: LINEA_PEDIDO,
+            llega: { type: nulo('string'), description: 'Fecha de llegada AAAA-MM-DD' },
+        },
     },
     borrarPedido: {
         permiso: 'supplier_orders.delete', preparar: borrarPedido,
@@ -445,18 +568,18 @@ export const ACCIONES = {
     },
     crearProveedor: {
         permiso: 'suppliers.create', preparar: crearProveedor,
-        que: 'PREPARA la creación de un proveedor.',
+        que: 'PREPARA la creación de un proveedor. Solo el nombre es obligatorio: lo que no te dijeron va null. Llámala apenas te lo pidan.',
         params: { nombre: { type: nulo('string') }, vendedor: { type: nulo('string') }, diasPedido: { type: nulo('string') }, diasEntrega: { type: nulo('string') } },
     },
 };
 
-export async function prepararAccion(nombre, turso, companyId, session, params, { moneda = 'CLP', hoy }) {
+export async function prepararAccion(nombre, turso, companyId, session, params, { moneda = 'CLP', hoy, pedidoEnArmado = null }) {
     const accion = ACCIONES[nombre];
     if (!accion) return { error: 'Acción no disponible' };
     if (!(await tienePermiso(turso, session.uid, companyId, accion.permiso))) {
         return { error: 'Este usuario no tiene permiso para hacer esto. Díselo: lo puede activar el dueño en Roles y permisos.' };
     }
-    const r = await accion.preparar(turso, companyId, session, params || {}, { plata: (v) => formatCurrency(Number(v) || 0, moneda), hoy });
+    const r = await accion.preparar(turso, companyId, session, params || {}, { plata: (v) => formatCurrency(Number(v) || 0, moneda), hoy, pedidoEnArmado });
     if (r.propuesta) r.propuesta.permiso = accion.permiso;
     return r;
 }

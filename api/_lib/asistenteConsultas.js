@@ -88,7 +88,7 @@ export const TEMAS = {
         },
     },
     boletas: {
-        que: 'Cada boleta del mostrador: número, hora, total, medio de pago, vendedor, cliente. Sirve para medios de pago, ventas de un cliente, horas. No incluye anuladas, abonos ni encargos.',
+        que: 'Cada boleta del mostrador: número, hora, total, medio de pago, vendedor, cliente. Sirve para medios de pago, ventas de un cliente, horas. No incluye anuladas, abonos ni encargos. Para cuánto pasó por cada datáfono usa ventasPorDatafono.',
         desde: 'sales s', empresa: 's.company_id', fecha: ['s.date', 'utc'],
         siempre: `s.status != 'cancelled' AND NOT (${ES_ABONO})`,
         joins: { u: JOIN_USUARIO('s', 'user_id') },
@@ -325,7 +325,7 @@ export const TEMAS = {
         },
     },
     conciliaciones: {
-        que: 'Depósitos de los datáfonos conciliados contra las ventas con tarjeta.',
+        que: 'Depósitos de los datáfonos ya conciliados contra las ventas con tarjeta. Para cuánto se cobró por cada datáfono usa ventasPorDatafono.',
         desde: 'payment_reconciliations k', empresa: 'k.company_id', fecha: ['k.deposit_date', 'dia'],
         joins: { te: 'LEFT JOIN payment_terminals te ON te.id = k.terminal_id' },
         campos: { datafono: t('te.name'), depositado: n('k.deposit_amount'), esperado: n('k.expected_amount'), diferencia: n('k.difference'), nota: t('k.notes') },
@@ -959,4 +959,84 @@ export async function porPagar(turso, companyId, { hoy }) {
         facturas: recortar(facturas.rows.map((f) => ({ ...f, vencida: Boolean(f.vence && f.vence < hoy) })), 8000), total_facturas: total(facturas.rows, 'saldo'),
         fondos: (fondos || []).map((f) => ({ fondo: f.name, saldo: f.balance, activo: f.active })),
     };
+}
+
+// ── Datáfonos ────────────────────────────────────────────────────────────
+//
+// Kevin, 4-dic-2026: «de lo que es en débito, ¿cuánto fue por máquina TU y cuánto por
+// Compraquí?», y VECI contestó que el sistema no lo identificaba. Sí lo guarda: al
+// cobrar con tarjeta se elige el datáfono, pero queda dentro de payment_details (un
+// JSON, con el nombre o, en ventas viejas, el id), no en una columna, y ningún tema lo
+// leía. Se suma con el mismo criterio que la pantalla de Conciliación
+// (registerActions.js, terminalCardSales): boletas con tarjeta, la parte con tarjeta de
+// los pagos mixtos y los abonos de encargos con tarjeta.
+
+const MAX_DIAS_DATAFONO = 366;
+const SIN_DATAFONO = 'Sin datáfono marcado';
+const leerJSON = (v) => { try { const x = JSON.parse(v || '{}'); return x && typeof x === 'object' ? x : {}; } catch { return {}; } };
+
+/** Cuánto pasó por cada datáfono en un período, día de la empresa. */
+export async function ventasPorDatafono(turso, companyId, { desde, hasta } = {}, { tz = TZ_DEFECTO, hoy, moneda = 'CLP' } = {}) {
+    const d = FECHA.test(desde || '') ? desde : hoy;
+    const h = FECHA.test(hasta || '') ? hasta : hoy;
+    if (d > h) return { error: 'La fecha "desde" es posterior a "hasta".' };
+    if ((Date.parse(h) - Date.parse(d)) / 86400000 > MAX_DIAS_DATAFONO) return { error: 'Hasta un año por consulta: pídelo por partes.' };
+    // Primero el rango ancho sobre la columna pelada (entra por el índice); después el día exacto de la empresa.
+    const rango = (col) => ({ sql: `${col} >= ? AND ${col} < ? AND date(${horaLocalSQL(col, tz)}) BETWEEN ? AND ?`, args: [masDias(d, -1), masDias(h, 2), d, h] });
+    const v = rango('s.date');
+    const e = rango('pp.created_at');
+    const [ventas, encargos, maquinas] = await turso.batch([
+        {
+            sql: `SELECT s.total, s.payment_method AS medio, s.payment_details AS detalle, CASE WHEN ${ES_ABONO} THEN 1 ELSE 0 END AS abono
+                  FROM sales s WHERE s.company_id = ? AND ${v.sql} AND s.status != 'cancelled' AND s.payment_method IN ('Tarjeta', 'Mixto')`,
+            args: [companyId, ...v.args],
+        },
+        {
+            sql: `SELECT pp.amount, pp.terminal_id FROM preorder_payments pp JOIN preorders po ON po.id = pp.preorder_id
+                  WHERE po.company_id = ? AND ${e.sql} AND pp.method = 'Tarjeta' AND po.status != 'canceled'`,
+            args: [companyId, ...e.args],
+        },
+        { sql: 'SELECT id, name FROM payment_terminals WHERE company_id = ?', args: [companyId] },
+    ], 'read');
+
+    const porId = new Map(maquinas.rows.map((m) => [Number(m.id), m.name]));
+    const nombres = new Set(maquinas.rows.map((m) => m.name));
+    // El datáfono se guarda con su nombre; en ventas viejas, con su id.
+    const cual = (t) => {
+        if (t === null || t === undefined || t === '') return SIN_DATAFONO;
+        if (nombres.has(t)) return t;
+        const id = Number(t);
+        return (Number.isFinite(id) && porId.get(id)) || String(t);
+    };
+    const grupos = new Map();
+    const sumar = (datafono, monto, tipo) => {
+        if (!(monto > 0)) return;
+        const g = grupos.get(datafono) || { datafono, total: 0, operaciones: 0, boletas: 0, abonos_de_clientes: 0, encargos: 0 };
+        g.total += monto;
+        g.operaciones += 1;
+        g[tipo] += monto;
+        grupos.set(datafono, g);
+    };
+    for (const s of ventas.rows) {
+        const det = leerJSON(s.detalle);
+        const tipo = Number(s.abono) ? 'abonos_de_clientes' : 'boletas';
+        if (s.medio === 'Tarjeta') sumar(cual(det.terminal), Number(s.total) || 0, tipo);
+        else {
+            const partes = Array.isArray(det.mixedPayments) ? det.mixedPayments : Array.isArray(det.methods) ? det.methods : [];
+            for (const m of partes) if (m?.method === 'Tarjeta') sumar(cual(m.terminal), Number(m.amount) || 0, tipo);
+        }
+    }
+    for (const p of encargos.rows) sumar(cual(p.terminal_id), Number(p.amount) || 0, 'encargos');
+
+    const plata = (x) => Math.round(x * 100) / 100;
+    const lista = [...grupos.values()].sort((a, b) => b.total - a.total)
+        .map((g) => ({ ...g, total: plata(g.total), boletas: plata(g.boletas), abonos_de_clientes: plata(g.abonos_de_clientes), encargos: plata(g.encargos) }));
+    const pesos = moneda === 'CLP' ? redondearPesos : (x) => x;
+    return pesos({
+        periodo: { desde: d, hasta: h },
+        total_tarjeta: plata(lista.reduce((s, g) => s + g.total, 0)),
+        operaciones: lista.reduce((s, g) => s + g.operaciones, 0),
+        por_datafono: lista,
+        nota: 'El sistema no separa débito de crédito: todo es tarjeta. «boletas» incluye la parte con tarjeta de los pagos mixtos.',
+    });
 }

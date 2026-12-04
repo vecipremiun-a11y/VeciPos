@@ -13,7 +13,7 @@ import { createClient } from '@libsql/client';
 import { readFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepararAccion, revisarAbono, ACCIONES } from '../../api/_lib/asistenteAcciones.js';
+import { prepararAccion, revisarAbono, ACCIONES, leerPedidoEnArmado } from '../../api/_lib/asistenteAcciones.js';
 import { proponerCambiosProducto } from '../../api/_lib/aiPropuestaProducto.js';
 import { ejecutarHerramienta, numerosFueraDePropuesta } from '../../api/ai/consultar.js';
 import { purchaseActions } from '../../api/_lib/purchaseActions.js';
@@ -35,7 +35,7 @@ const q = (sql, args = []) => db.execute({ sql, args });
 const fila = async (sql, args = []) => (await q(sql, args)).rows[0];
 const HOY = '2026-12-02';
 const KEVIN = { uid: 1, username: 'kevin' };
-const P = (nombre, params, ses = KEVIN, emp = 'acme') => prepararAccion(nombre, db, emp, ses, params, { moneda: 'CLP', hoy: HOY });
+const P = (nombre, params, ses = KEVIN, emp = 'acme', pedidoEnArmado = null) => prepararAccion(nombre, db, emp, ses, params, { moneda: 'CLP', hoy: HOY, pedidoEnArmado });
 const foto = async () => {
     const tablas = (await q("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")).rows.map((x) => x.name);
     const r = await db.batch(tablas.map((t) => `SELECT '${t}' AS t, COUNT(*) AS n FROM ${t}`), 'read');
@@ -91,7 +91,37 @@ try {
     r = await P('crearPedido', { proveedorId: 1, productos: [{ productoId: 2, cantidad: 12, costo: null }, { productoId: 1, cantidad: 10, costo: 300 }], llega: '2026-12-05' });
     check('pedido: costo de la ficha y total con IVA', r.propuesta?.datos.total_amount === 12 * 1500 * 1.19 + 10 * 300 * 1.19 && r.propuesta.datos.items[0].costWithTax === 1785 && r.propuesta.datos.seller_name === 'Juan', JSON.stringify(r.propuesta?.datos));
     const propPedido = r.propuesta;
-    check('producto sin costo en la ficha: lo pide', /costo sin IVA de "Pan"/.test((await P('crearPedido', { proveedorId: 1, productos: [{ productoId: 3, cantidad: 1, costo: null }], llega: null })).faltan?.[0]));
+    check('producto sin costo en la ficha: lo pide', /costo de "Pan"/.test((await P('crearPedido', { proveedorId: 1, productos: [{ productoId: 3, cantidad: 1, costo: null }], llega: null })).faltan?.[0]));
+
+    // ── Pedido armado de a poco, dictando (Kevin, 4-dic-2026) ──
+    const papa = { productoId: 3, cantidad: 25, costo: null, total: 18000 };
+    const enArmado = (prop) => leerPedidoEnArmado({ proveedorId: prop.datos.supplier_id, llega: prop.datos.expected_delivery_date, items: prop.datos.items });
+    r = await P('crearPedido', { lista: 'agregar', proveedorId: null, productos: [papa], llega: null });
+    let it = r.propuesta?.datos.items[0];
+    check('«un saco de papa de 25 kilos me costó $18.000»: 25 kg a $720 el kilo con IVA, como el modo Por caja', it?.quantity === 25 && it.costWithTax === 720 && it.cost === 605.04 && r.propuesta.datos.total_amount === 18000, JSON.stringify(it));
+    check('sin proveedor: se arma igual, pero no deja crearlo', r.propuesta.titulo === 'Pedido en armado' && /Falta el proveedor/.test(r.propuesta.bloqueada) && r.propuesta.armando === true && r.propuesta.datos.supplier_id === null && /pregúntalo cuando termine/.test(r.instruccion), JSON.stringify(r.propuesta));
+    check('la tarjeta dice kilos, costo y total', JSON.stringify(r.propuesta.items[0]) === JSON.stringify({ nombre: 'Pan', cantidad: '25 kg', costo: '$605 + IVA', costo_con_iva: '$720', total: '$18.000' }), JSON.stringify(r.propuesta.items[0]));
+    let armado = enArmado(r.propuesta);
+    r = await P('crearPedido', { lista: 'agregar', proveedorId: null, productos: [{ productoId: 2, cantidad: 6, costo: null, total: null }], llega: null }, KEVIN, 'acme', armado);
+    check('agregar: solo lo nuevo, y la lista queda entera', r.propuesta?.datos.items.length === 2 && r.propuesta.datos.items[0].costWithTax === 720 && r.propuesta.datos.items[1].cost === 1500 && r.propuesta.datos.total_amount === 18000 + 6 * 1500 * 1.19, JSON.stringify(r.propuesta?.datos));
+    armado = enArmado(r.propuesta);
+    r = await P('crearPedido', { lista: 'agregar', proveedorId: null, productos: [papa], llega: null }, KEVIN, 'acme', armado);
+    check('otro saco de papa: suma los kilos, como la pantalla Pedidos', r.propuesta.datos.items[0].quantity === 50 && r.propuesta.datos.items[0].total === 36000);
+    check('el mensaje puede decir lo recién agregado ($18.000) aunque la papa ya vaya en $36.000', numerosFueraDePropuesta('Agregué otro saco de papa por $18.000: van 50 kg, $36.000.', r.propuesta).length === 0 && r.propuesta.filas.some(([k, v]) => k === 'Recién agregado' && v === 'Pan 25 kg por $18.000'), JSON.stringify(r.propuesta.filas));
+    r = await P('crearPedido', { lista: 'corregir', proveedorId: null, productos: [{ productoId: 2, cantidad: 0, costo: null, total: null }, { productoId: 3, cantidad: 30, costo: null, total: null }], llega: null }, KEVIN, 'acme', armado);
+    check('corregir: saca la coca y deja la papa en 30 kg al mismo precio', r.propuesta.datos.items.length === 1 && r.propuesta.datos.items[0].quantity === 30 && r.propuesta.datos.items[0].costWithTax === 720, JSON.stringify(r.propuesta.datos.items));
+    r = await P('crearPedido', { lista: 'agregar', proveedorId: 1, productos: [], llega: '2026-12-05' }, KEVIN, 'acme', armado);
+    check('al final el proveedor: ahora sí se puede crear', !r.propuesta.bloqueada && r.propuesta.datos.supplier_id === 1 && r.propuesta.datos.items.length === 2 && r.propuesta.titulo === 'Crear pedido a proveedor', JSON.stringify(r.propuesta));
+    check('el pedido completo pasa el control de cifras del mensaje', numerosFueraDePropuesta('Anoté la papa: 25 kg a $720 el kilo ($605 + IVA), total $18.000.', r.propuesta).length === 0);
+    r = await P('crearPedido', { lista: 'nueva', proveedorId: 1, productos: [{ productoId: 1, cantidad: 2.6, costo: 300, total: null }], llega: null }, KEVIN, 'acme', armado);
+    check('nueva: empieza de cero (y por unidad no hay 2,6 yogures)', r.propuesta.datos.items.length === 1 && r.propuesta.datos.items[0].quantity === 3 && !r.propuesta.armando);
+    const ajeno = leerPedidoEnArmado({ proveedorId: 2, items: [{ id: 9, quantity: 1, cost: 1, taxRate: 19 }, { id: 1, quantity: -3, cost: 300, taxRate: 19 }, { id: 2, quantity: 1, cost: 1500, taxRate: 19, costWithTax: 99999 }] });
+    r = await P('crearPedido', { lista: 'agregar', proveedorId: null, productos: [], llega: null }, KEVIN, 'acme', { ...ajeno, proveedorId: null });
+    check('la lista viene del navegador: un producto de otra empresa se saca, lo inválido no entra y el costo con IVA se recalcula', r.propuesta?.datos.items.length === 1 && r.propuesta.datos.items[0].costWithTax === 1785 && r.propuesta.avisos.some((a) => /ya no existe/.test(a)), JSON.stringify(r));
+    check('y un proveedor de otra empresa en la lista: no', Boolean((await P('crearPedido', { lista: 'agregar', proveedorId: null, productos: [], llega: null }, KEVIN, 'acme', ajeno)).faltan));
+    const ctxP = { turso: db, companyId: 'acme', session: KEVIN, moneda: 'CLP', hoy: HOY, tz: 'America/Santiago', pedidoEnArmado: null };
+    check('crearPedido sigue por ejecutarHerramienta con la lista del contexto', (await ejecutarHerramienta({ ...ctxP, pedidoEnArmado: armado }, 'crearPedido', { lista: 'agregar', proveedorId: null, productos: [], llega: null })).propuesta?.datos.items.length === 2);
+
     check('proveedor o producto de otra empresa: no', Boolean((await P('crearPedido', { proveedorId: 2, productos: [{ productoId: 2, cantidad: 1, costo: 1 }], llega: null })).faltan) && Boolean((await P('crearPedido', { proveedorId: 1, productos: [{ productoId: 9, cantidad: 1, costo: 1 }], llega: null })).error));
 
     // ── Abono ──

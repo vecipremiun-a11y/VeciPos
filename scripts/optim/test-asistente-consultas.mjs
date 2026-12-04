@@ -14,7 +14,7 @@ import { createClient } from '@libsql/client';
 import { readFileSync, readdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TEMAS, catalogoDeTemas, consultar, fichaProducto, verDocumento, trabajoDelDia, porPagar } from '../../api/_lib/asistenteConsultas.js';
+import { TEMAS, catalogoDeTemas, consultar, fichaProducto, verDocumento, trabajoDelDia, porPagar, ventasPorDatafono } from '../../api/_lib/asistenteConsultas.js';
 import { definirHerramientas, ejecutarHerramienta, instrucciones } from '../../api/ai/consultar.js';
 
 let fallas = 0;
@@ -221,6 +221,38 @@ try {
     check('revisión del día: otro rol no', /solo para el dueño/.test((await ejecutarHerramienta({ ...ctx, session: { uid: 2 } }, 'revisionDelDia', {})).error));
     const guia = instrucciones(ctx);
     check('sabe con quién habla, de qué negocio, la fecha y desde cuándo', /Acme/.test(guia) && /Kevin, dueño/.test(guia) && /2026-12-02\), son las 17:08/.test(guia) && /2024-03-01/.test(guia), guia.slice(0, 500));
+
+    // ══ 7. Por datáfono (Kevin, 4-dic-2026: «¿cuánto fue por máquina TU y cuánto por Compraquí?») ══
+    const dat = await abrir('datafono.db'); bases.push(dat);
+    const d = (sql) => dat.execute(sql);
+    await d('PRAGMA foreign_keys = OFF');
+    await d("INSERT INTO payment_terminals (id, company_id, name, is_active) VALUES (1,'acme','Máquina TU',1),(2,'acme','Compraquí',1),(3,'otra','Máquina TU',1)");
+    const venta = (id, fecha, total, medio, det, extra = {}) => dat.execute({
+        sql: 'INSERT INTO sales (id, date, total, items, payment_method, payment_details, status, summary, company_id) VALUES (?,?,?,?,?,?,?,?,?)',
+        args: [id, fecha, total, '[]', medio, typeof det === 'string' ? det : JSON.stringify(det), extra.estado || 'completed', extra.resumen || 'Venta', extra.empresa || 'acme'],
+    });
+    await venta(1, '2026-12-04T15:00:00.000Z', 10000, 'Tarjeta', { terminal: 'Máquina TU' });
+    await venta(2, '2026-12-04T16:00:00.000Z', 5000, 'Tarjeta', { terminal: 2 });   // venta vieja: el id
+    await venta(3, '2026-12-04T17:00:00.000Z', 10000, 'Mixto', { mixedPayments: [{ method: 'Efectivo', amount: 3000 }, { method: 'Tarjeta', amount: 7000, terminal: 'Compraquí' }] });
+    await venta(4, '2026-12-04T18:00:00.000Z', 4000, 'Tarjeta', { terminal: 'Máquina TU' }, { resumen: 'Abono de Cliente Juan' });
+    await venta(5, '2026-12-04T19:00:00.000Z', 99999, 'Tarjeta', { terminal: 'Máquina TU' }, { estado: 'cancelled' });
+    await venta(6, '2026-12-04T20:00:00.000Z', 2500, 'Tarjeta', {});
+    await venta(7, '2026-12-05T02:00:00.000Z', 1500, 'Tarjeta', { terminal: 'Máquina TU' });   // 23:00 del 4 en Chile
+    await venta(8, '2026-12-04T02:30:00.000Z', 8000, 'Tarjeta', { terminal: 'Máquina TU' });   // 23:30 del 3 en Chile
+    await venta(9, '2026-12-04T15:00:00.000Z', 70000, 'Tarjeta', { terminal: 'Máquina TU' }, { empresa: 'otra' });
+    await venta(10, '2026-12-04T21:00:00.000Z', 1000, 'Tarjeta', '{malo');
+    await venta(11, '2026-12-04T21:30:00.000Z', 3000, 'Efectivo', {});
+    await d("INSERT INTO preorders (id, company_id, client_name, due_date, due_time, status) VALUES (1,'acme','Ana','2026-12-06','10:00','pending'),(2,'acme','Luis','2026-12-06','10:00','canceled')");
+    await d("INSERT INTO preorder_payments (preorder_id, amount, method, terminal_id, created_at) VALUES (1, 6000, 'Tarjeta', 1, '2026-12-04 16:00:00'), (2, 9000, 'Tarjeta', 1, '2026-12-04 16:00:00'), (1, 2000, 'Efectivo', NULL, '2026-12-04 16:00:00')");
+    const pd = await ventasPorDatafono(dat, 'acme', { desde: null, hasta: null }, { tz: TZ, hoy: '2026-12-04' });
+    const maq = (n) => pd.por_datafono.find((g) => g.datafono === n) || {};
+    check('por datáfono: Máquina TU = boleta + abono + encargo + la de las 23:00', maq('Máquina TU').total === 21500 && maq('Máquina TU').operaciones === 4 && maq('Máquina TU').boletas === 11500 && maq('Máquina TU').abonos_de_clientes === 4000 && maq('Máquina TU').encargos === 6000, JSON.stringify(maq('Máquina TU')));
+    check('Compraquí = la del id viejo + la parte con tarjeta del pago mixto', maq('Compraquí').total === 12000 && maq('Compraquí').operaciones === 2, JSON.stringify(maq('Compraquí')));
+    check('sin datáfono (y el JSON roto) aparte; nada de anuladas, otra empresa, efectivo ni del día 3', maq('Sin datáfono marcado').total === 3500 && pd.total_tarjeta === 37000 && pd.operaciones === 8 && pd.por_datafono[0].datafono === 'Máquina TU', JSON.stringify(pd));
+    check('el día 3 tiene solo la de las 23:30', (await ventasPorDatafono(dat, 'acme', { desde: '2026-12-03', hasta: '2026-12-03' }, { tz: TZ, hoy: '2026-12-04' })).total_tarjeta === 8000);
+    check('fechas al revés o más de un año: lo dice', /posterior/.test((await ventasPorDatafono(dat, 'acme', { desde: '2026-12-05', hasta: '2026-12-01' }, { tz: TZ, hoy: '2026-12-04' })).error) && /un año/.test((await ventasPorDatafono(dat, 'acme', { desde: '2024-01-01', hasta: '2026-12-01' }, { tz: TZ, hoy: '2026-12-04' })).error));
+    check('VECI la tiene como herramienta', defs.some((x) => x.name === 'ventasPorDatafono') && /ventasPorDatafono/.test(guia) && (await ejecutarHerramienta({ ...ctx, turso: dat, hoy: '2026-12-04' }, 'ventasPorDatafono', { desde: null, hasta: null })).total_tarjeta === 37000);
+
     const largo = JSON.stringify(defs).length + guia.length;
     console.log(`      (catálogo de temas: ${catalogoDeTemas().length} caracteres; herramientas + guía: ${largo}, unos ${Math.round(largo / 3.6)} tokens)`);
 } finally {

@@ -24,9 +24,9 @@ import { limpiarParaIA } from '../_lib/aiRedaccion.js';
 import { supplierOrderFromInvoice } from '../_lib/purchaseActions.js';
 import { proponerCambiosProducto } from '../_lib/aiPropuestaProducto.js';
 import {
-    TEMAS, catalogoDeTemas, consultar, fichaProducto, verDocumento, trabajoDelDia, porPagar,
+    TEMAS, catalogoDeTemas, consultar, fichaProducto, verDocumento, trabajoDelDia, porPagar, ventasPorDatafono,
 } from '../_lib/asistenteConsultas.js';
-import { ACCIONES, prepararAccion } from '../_lib/asistenteAcciones.js';
+import { ACCIONES, prepararAccion, leerPedidoEnArmado } from '../_lib/asistenteAcciones.js';
 import { datosDeEmpresa, revisarNegocio } from '../_lib/asistenteDiario.js';
 import { MEMORIA, leerNotas, misRecordatorios } from '../_lib/asistenteMemoria.js';
 
@@ -129,6 +129,14 @@ const LECTURAS = {
         que: 'Lo que falta pagar (cuentas del local y facturas de proveedor, con su vencimiento) y el saldo de los fondos.',
         params: {},
         correr: (ctx) => porPagar(ctx.turso, ctx.companyId, ctx),
+    },
+    ventasPorDatafono: {
+        que: 'Cuánto se cobró con tarjeta por cada datáfono (máquina de tarjeta) en un período: boletas (con la parte con tarjeta de los pagos mixtos), abonos de clientes y abonos de encargos. El sistema no separa débito de crédito. Para los depósitos ya conciliados, el tema conciliaciones.',
+        params: {
+            desde: { type: nulo('string'), description: 'AAAA-MM-DD. null = hoy' },
+            hasta: { type: nulo('string'), description: 'AAAA-MM-DD. null = hoy' },
+        },
+        correr: (ctx, p) => ventasPorDatafono(ctx.turso, ctx.companyId, p, ctx),
     },
     revisionDelDia: {
         que: 'La revisión del negocio de hoy: lo que se acaba, lo que vence, deudas, cajas, costos que subieron. Para "¿qué tengo que hacer hoy?" o "¿qué me recomiendas?".',
@@ -302,7 +310,7 @@ export function instrucciones(ctx, conImagen = false, { paraVoz = false } = {}) 
         'Tienes toda la historia de la empresa, desde su primera venta. Nunca digas que solo ves los últimos días: si piden algo antiguo, consúltalo con esas fechas. Si un listado viene cortado, pide la página siguiente con «saltar».',
         'Si la pregunta necesita varios datos, pídelos todos antes de responder.',
         'Las cifras totales salen de «totales». No sumes filas a mano.',
-        'Para "cuánto vendí" usa el tema ventas. Para qué se vendió y cuánto se ganó, utilidad. Para medios de pago u horas de una boleta, boletas.',
+        'Para "cuánto vendí" usa el tema ventas. Para qué se vendió y cuánto se ganó, utilidad. Para medios de pago u horas de una boleta, boletas. Para cuánto pasó por cada datáfono (máquina de tarjeta), ventasPorDatafono.',
         'Un LISTADO puede ser una parte: que algo no aparezca no prueba que no exista. Si buscabas algo puntual, búscalo por su nombre. Pero una BÚSQUEDA por nombre que vuelve vacía sí es concluyente: di derecho que no está.',
         'Si hay más resultados de los que muestras, di cuántos son en total.',
         'Si la pregunta es ambigua (no dice de qué fecha), asume lo más razonable y di qué asumiste. Usa lo que ya se habló: "¿y ayer?", "¿y el otro?" se refieren a lo anterior.',
@@ -310,6 +318,9 @@ export function instrucciones(ctx, conImagen = false, { paraVoz = false } = {}) 
         '',
         'HACER',
         'Puedes preparar: crear, cambiar o borrar un producto; crear o borrar un pedido a proveedor; ingresar una compra (también desde un pedido); registrar el pago de un cliente; crear un proveedor.',
+        // Kevin, 4-dic-2026: dictándole lo que iba comprando, VECI contestó que no podía ir agregando.
+        'Un pedido se puede ir armando de a poco: si la persona va dictando lo que compra, cada vez que nombre algo búscalo y llama a crearPedido con lista "agregar" y SOLO lo nuevo. Nunca le pidas que te lo diga todo junto. Si dice cuánto pagó por un saco o una caja y cuánto trae, eso va en total (con IVA) y la cantidad en la unidad del producto (kilos si se vende por kilo). El proveedor puede quedar para el final.',
+        'Mientras haya algo en pantalla para confirmar, un «sí» de la persona lo confirma: no le hagas otras preguntas de sí o no; pregunta de otra forma («¿a qué precio lo dejo?»).',
         'También puedes recordar: anotar algo del negocio para tenerlo siempre presente (anotar, olvidarNota) y crear recordatorios con fecha para quien te habla (recordar, quitarRecordatorio). Para "recuérdame el viernes…" calcula la fecha desde hoy.',
         'Si la persona cuenta algo que va a servir en otras conversaciones (qué día viene un proveedor, cómo prefiere ver los datos, una regla del local), ofrécele recordarlo llamando a anotar: la tarjeta ya es la pregunta. Como mucho una vez por conversación, y nunca si ya dijo que no.',
         'Llama a la herramienta apenas te lo pidan, aunque falten datos (van null): te dice qué preguntar. Pregunta todo lo que falta en un solo mensaje, con las opciones. Nunca inventes un precio, un costo, una cantidad ni un código.',
@@ -366,7 +377,7 @@ export default async function handler(req, res) {
 
     try {
         const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
-        const { companyId, pregunta, historial = [], imagen = null, paraVoz = false } = body;
+        const { companyId, pregunta, historial = [], imagen = null, paraVoz = false, pedidoEnArmado = null } = body;
 
         if (!companyId) return res.status(400).json({ success: false, error: 'Falta companyId' });
         if (!pregunta || typeof pregunta !== 'string' || !pregunta.trim()) {
@@ -422,7 +433,8 @@ export default async function handler(req, res) {
         }
 
         // ── El ciclo con el modelo ───────────────────────────────────────
-        const ctx = { turso, companyId, session, ...(await contexto(turso, companyId, session)) };
+        // El pedido que se viene armando (ver crearPedido en asistenteAcciones.js).
+        const ctx = { turso, companyId, session, pedidoEnArmado: leerPedidoEnArmado(pedidoEnArmado), ...(await contexto(turso, companyId, session)) };
         const guia = instrucciones(ctx, Boolean(imagen), { paraVoz: paraVoz === true && !imagen });
 
         const openai = getOpenAI();
@@ -494,7 +506,10 @@ export default async function handler(req, res) {
                 let salida;
                 try {
                     const params = JSON.parse(llamada.arguments || '{}');
-                    salida = await ejecutarHerramienta(ctx, llamada.name, params, Boolean(propuesta));
+                    // Dos productos en dos llamadas de la misma vuelta: la segunda se suma a la primera.
+                    const sigueElPedido = llamada.name === 'crearPedido' && propuesta?.tipo === 'crear_pedido';
+                    if (sigueElPedido) ctx.pedidoEnArmado = leerPedidoEnArmado({ proveedorId: propuesta.datos.supplier_id, llega: propuesta.datos.expected_delivery_date, items: propuesta.datos.items });
+                    salida = await ejecutarHerramienta(ctx, llamada.name, params, Boolean(propuesta) && !sigueElPedido);
                     if (salida?.propuesta) propuesta = salida.propuesta;
                     if (Object.hasOwn(LECTURAS, llamada.name) && leido.length < 200_000) leido += JSON.stringify(salida).slice(0, 24000);
                     const nombre = LECTURAS[llamada.name]?.nombre?.(params) || llamada.name;
