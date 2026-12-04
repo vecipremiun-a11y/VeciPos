@@ -249,7 +249,7 @@ const MainLayout = () => {
             subItems: [
                 // Primero a propósito: el asistente responde en una pregunta lo que
                 // en los reportes de abajo son varios clics y saber dónde mirar.
-                { icon: Sparkles, label: 'Asistente IA', path: '/asistente', permission: 'ai.use', moduleKey: 'ai' },
+                { icon: Sparkles, label: 'VECI · Asistente', path: '/asistente', permission: 'ai.use', moduleKey: 'ai' },
                 {
                     icon: ShoppingCart, label: 'Ventas', isSubgroup: true,
                     children: [

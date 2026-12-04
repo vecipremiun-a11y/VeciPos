@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Sparkles, Send, AlertTriangle, Loader2, Mic, MicOff, ImagePlus, X, MessageSquarePlus, History, Bell, BookMarked } from 'lucide-react';
+import { Sparkles, Send, AlertTriangle, Loader2, Mic, MicOff, ImagePlus, X, MessageSquarePlus, History, Bell, BookMarked, AudioLines, PhoneOff, Ear } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import { hayConexion, alCambiarConexion } from '../lib/conectividad';
@@ -8,13 +8,19 @@ import { ejecutarPropuesta, respuestaCorta } from '../lib/asistenteEjecutar';
 import { dataApiCall } from '../lib/dataApi';
 import { formatInCompanyTime } from '../lib/dateHelpers';
 import AsistentePanel from '../components/AsistentePanel';
+import { llamarVeci, hayVozVeci } from '../lib/veciConexion';
+import { escucharNombre, hayManosLibres } from '../lib/despertarVeci';
 
-// Asistente IA: preguntarle al negocio en castellano.
+// VECI, la asistente: preguntarle al negocio en castellano, escribiendo o hablando.
 //
 // La pantalla es deliberadamente tonta. Toda la lógica que importa —licencia,
 // cupo, ritmo, qué se puede consultar y preparar— vive en el servidor
 // (api/ai/consultar.js), porque acá controla gasto real y el navegador no es
 // una fuente confiable para eso.
+//
+// Hablando (desde el 3-dic-2026): la voz de OpenAI Realtime escucha y habla, pero
+// las respuestas las da el mismo /api/ai/consultar que lo escrito, y lo que queda
+// escrito es lo de ahí (src/lib/veciMotor.js). Una sola VECI.
 
 const SUGERENCIAS = [
     '¿Cuánto vendí hoy?',
@@ -27,6 +33,13 @@ const SUGERENCIAS = [
 
 // Cuántos mensajes anteriores se mandan: con 6 se perdía a mitad de un pedido.
 const MAX_HISTORIAL = 16;
+
+// Con el micrófono prendido y nadie hablando, se corta: un local tiene ruido, y la
+// voz cuesta por minuto.
+const VOZ_SIN_HABLAR_MS = 90_000;
+
+const ESTADO_VOZ = { escuchando: 'Te escucho…', hablando: 'VECI está hablando', pensando: 'Revisando tus datos…' };
+const reloj = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
 // La IA marca lo importante entre **asteriscos**. Solo eso: nada de HTML suyo.
 const conNegrita = (texto) => String(texto).split(/\*\*(.+?)\*\*/g)
@@ -46,7 +59,10 @@ const abiertas = new Map();
 const nuevoId = () => globalThis.crypto?.randomUUID?.()
     || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
 const sello = (m) => ({ ...m, en: new Date().toISOString() });
-const paraGuardar = (m) => (m.imagen ? { ...m, imagen: true } : m);
+const paraGuardar = (m) => {
+    const { pendiente: _p, itemId: _i, ...resto } = m;
+    return resto.imagen ? { ...resto, imagen: true } : resto;
+};
 const leerUltima = (clave) => { try { return JSON.parse(localStorage.getItem(`asistente_chat:${clave}`)); } catch { return null; } };
 const guardarUltima = (clave, v) => { try { localStorage.setItem(`asistente_chat:${clave}`, JSON.stringify(v)); } catch { /* sin almacenamiento */ } };
 
@@ -77,6 +93,21 @@ const Asistente = () => {
     const [imagen, setImagen] = useState(null);   // { dataUrl, ancho, alto }
     const [propuesta, setPropuesta] = useState(null);
     const [aplicando, setAplicando] = useState(false);
+    // La llamada con VECI
+    const conexionRef = useRef(null);       // la llamada en curso, o null
+    const generacionRef = useRef(0);        // lo que llegue de una llamada ya cortada se ignora
+    const propuestaRef = useRef(null);
+    const mensajesRef = useRef([]);
+    const [voz, setVoz] = useState(null);   // null | { estado, desde, limite, silencio, ultimo }
+    const [vivo, setVivo] = useState('');   // lo que VECI va diciendo
+    const [ahora, setAhora] = useState(Date.now());
+    // Manos libres: llamarla diciendo «VECI» y colgar despidiéndose. Queda prendido
+    // en este equipo hasta que se apague.
+    const [manosLibres, setManosLibres] = useState(() => { try { return localStorage.getItem('veci_manos_libres') === '1'; } catch { return false; } });
+    const [esperandoNombre, setEsperandoNombre] = useState(false);
+    const [oido, setOido] = useState('');   // lo último que oyó esperando el nombre
+    const relojOido = useRef(null);
+    const [visible, setVisible] = useState(() => typeof document === 'undefined' || document.visibilityState === 'visible');
     const finRef = useRef(null);
     const cortarDictado = useRef(null);
     const archivoRef = useRef(null);
@@ -147,7 +178,284 @@ const Asistente = () => {
 
     useEffect(() => {
         finRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }, [mensajes, pensando]);
+    }, [mensajes, pensando, vivo]);
+
+    useEffect(() => { propuestaRef.current = propuesta; }, [propuesta]);
+    useEffect(() => { mensajesRef.current = mensajes; }, [mensajes]);
+    const vozRef = useRef(null);
+    useEffect(() => { vozRef.current = voz; }, [voz]);
+    const aplicarRef = useRef(null);
+    const cancelarRef = useRef(null);
+
+    // ── Pedido en armado ─────────────────────────────────────────────────
+    // Kevin, 4-dic-2026: le va dictando a VECI lo que compra. La lista no se pierde si
+    // VECI contesta otra cosa entremedio, si se confirma otra propuesta (un producto que
+    // faltaba crear) o si la app se recarga, que es como se perdía en Pedidos (71fa2ed).
+    const pedidoRef = useRef(null);
+    const clavePedido = useRef('');
+    clavePedido.current = `veciPedido:${clave}`;
+    const guardarPedido = useCallback((p) => {
+        pedidoRef.current = p;
+        try {
+            if (p) localStorage.setItem(clavePedido.current, JSON.stringify(p));
+            else localStorage.removeItem(clavePedido.current);
+        } catch { /* sin localStorage: la lista dura mientras la pantalla esté abierta */ }
+    }, []);
+    // Lo que queda en pantalla tras una respuesta: lo que trajo o, si no trajo nada, el
+    // pedido que se viene armando.
+    const mostrarPropuesta = useCallback((p) => {
+        if (p?.tipo === 'crear_pedido') guardarPedido(p);
+        const v = p || pedidoRef.current || null;
+        propuestaRef.current = v;
+        setPropuesta(v);
+        return v;
+    }, [guardarPedido]);
+
+    // ── La llamada con VECI ──────────────────────────────────────────────
+    const cerrarVeci = useCallback(() => {
+        generacionRef.current += 1;
+        conexionRef.current?.colgar();
+        conexionRef.current = null;
+        setVoz(null);
+        setVivo('');
+    }, []);
+    useEffect(() => cerrarVeci, [cerrarVeci]);   // al salir de la pantalla
+
+    // Lo que avisa la llamada. `gen`: lo de una llamada ya cortada (otra conversación) se ignora.
+    const alEventoVeci = useCallback((gen) => (tipo, d) => {
+        if (gen !== generacionRef.current) return;
+        switch (tipo) {
+            case 'respuesta':
+                setVivo('');
+                if (d?.error) { setMensajes(m => [...m, sello({ rol: 'error', texto: d.error })]); break; }
+                if (!d?.texto) break;
+                setMensajes(m => [...m, sello({ rol: 'ia', texto: d.texto, reportes: d.reportes || [], voz: true })]);
+                // La respuesta de luna trae su propuesta, o ninguna (igual que escrito): lo
+                // confirma la persona, con el botón o con un «sí». Una charla no la toca.
+                if (!d.charla) mostrarPropuesta(d.propuesta || null);
+                break;
+            case 'usuario_voz':
+                // Lo que dijo aparece al tiro como «…» y se completa cuando llega la transcripción.
+                setMensajes(m => {
+                    const i = m.findIndex(x => x.itemId === d.itemId);
+                    if (!d.listo) return i >= 0 ? m : [...m, sello({ rol: 'user', texto: '…', voz: true, itemId: d.itemId, pendiente: true })];
+                    if (i < 0) return d.texto ? [...m, sello({ rol: 'user', texto: d.texto, voz: true })] : m;
+                    if (!d.texto) return m.filter((_, j) => j !== i);   // ruido: no dijo nada
+                    const copia = [...m];
+                    copia[i] = { ...copia[i], texto: d.texto, pendiente: false };
+                    return copia;
+                });
+                break;
+            case 'parcial':
+                setVivo(d.texto);
+                break;
+            case 'escuchando':
+            case 'hablando':
+                setVoz(v => (v ? { ...v, estado: tipo, ultimo: Date.now() } : v));
+                break;
+            case 'pensando':
+                setPensando(Boolean(d));
+                if (d) setVoz(v => (v ? { ...v, estado: 'pensando', ultimo: Date.now() } : v));
+                break;
+            case 'colgar':
+                // Se despidió: se corta apenas termina de hablar.
+                colgarRef.current?.();
+                break;
+            case 'cupo':
+                setCupo(d);
+                break;
+            case 'error':
+                setMensajes(m => [...m, sello({ rol: 'error', texto: d })]);
+                break;
+            default:
+        }
+    }, [mostrarPropuesta]);
+
+    /**
+     * Le pregunta a VECI (/api/ai/consultar), escrito o hablado: es el mismo motor.
+     * `previos`: lo que se venía hablando ANTES de esta pregunta. `propuestaVista`: la
+     * que está en pantalla sin confirmar. `paraVoz`: la respuesta la va a leer la voz.
+     */
+    const pedirALuna = async ({ consulta, foto = null, previos, propuestaVista = null, paraVoz = false }) => {
+        // Una conversación retomada de otro día: lo de entonces puede haber cambiado.
+        const hoy = diaDeHoy();
+        const anteriores = previos.filter(m => !m.pendiente).slice(-MAX_HISTORIAL);
+        const desde = anteriores.map(m => (m.en ? formatInCompanyTime(m.en, zona, 'yyyy-MM-dd') : hoy)).find(d => d < hoy);
+        const enArmado = pedidoRef.current;
+        const resumen = (p) => JSON.stringify({ tipo: p.tipo, filas: p.filas || p.campos, items: p.items }).slice(0, 2500);
+        try {
+            const r = await fetch('/api/ai/consultar', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                body: JSON.stringify({
+                    companyId: activeCompanyId,
+                    pregunta: consulta,
+                    imagen: foto?.dataUrl || null,
+                    currency: currentCurrency,
+                    ...(paraVoz ? { paraVoz: true } : {}),
+                    // Solo lo nuevo viaja en cada pregunta: el servidor lo suma a esta lista.
+                    pedidoEnArmado: enArmado ? { proveedorId: enArmado.datos?.supplier_id, llega: enArmado.datos?.expected_delivery_date, items: enArmado.datos?.items } : null,
+                    // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
+                    // no perderse a mitad de un pedido. Si había una propuesta sin
+                    // confirmar, va también: "sí, pero a $1.500" se refiere a esa.
+                    historial: [
+                        ...(desde ? [{
+                            role: 'assistant',
+                            content: `[Esta conversación viene de antes: empezó el ${desde}. Lo que se dijo esos días puede estar desactualizado; si hace falta una cifra, vuelve a consultarla.]`,
+                        }] : []),
+                        ...anteriores.map(m => ({
+                            role: m.rol === 'user' ? 'user' : 'assistant',
+                            content: m.texto,
+                        })),
+                        ...(propuestaVista ? [{
+                            role: 'assistant',
+                            content: propuestaVista.tipo === 'crear_pedido'
+                                ? `[Pedido en armado en la pantalla, SIN crear. Para sumar o cambiar productos llama a crearPedido con lista "agregar" o "corregir" y solo lo nuevo. ${resumen(propuestaVista)}]`
+                                : `[Propuesta en pantalla, SIN confirmar. La persona no la confirmó: si pide un cambio, prepárala de nuevo. ${resumen(propuestaVista)}]`,
+                        }] : []),
+                        ...(enArmado && enArmado !== propuestaVista ? [{
+                            role: 'assistant',
+                            content: `[Además hay un pedido en armado, sin crear. Para sumarle algo llama a crearPedido con lista "agregar". ${resumen(enArmado)}]`,
+                        }] : []),
+                    ],
+                }),
+            });
+            const data = await r.json();
+            if (data?.cupo) setCupo(data.cupo);
+            return data || { success: false, error: 'No pude responder esa consulta.' };
+        } catch (e) {
+            return { success: false, error: 'No se pudo conectar: ' + e.message };
+        }
+    };
+
+    // ── Hablar ───────────────────────────────────────────────────────────
+    const colgarVoz = useCallback((aviso = null) => {
+        cerrarVeci();
+        if (aviso) setMensajes(m => [...m, sello({ rol: 'ia', texto: aviso })]);
+    }, [cerrarVeci]);
+
+    // `porNombre`: la llamaron diciendo «VECI» (manos libres). `primera`: lo que dijo
+    // junto con el nombre, que se contesta apenas abre la llamada.
+    const hablar = async ({ porNombre = false, primera = '' } = {}) => {
+        if (voz) { colgarVoz(); return; }
+        cortarDictado.current?.();
+        const ya = Date.now();
+        setVoz({ estado: 'conectando', desde: ya, limite: 600, silencio: false, ultimo: ya });
+        const gen = ++generacionRef.current;
+        const c = await llamarVeci({
+            companyId: activeCompanyId,
+            moneda: currentCurrency,
+            alEvento: alEventoVeci(gen),
+            // Lo hablado va a luna con lo que se venía hablando, sin la pregunta misma
+            // (ya está en pantalla como lo que dijo la persona).
+            consultar: ({ pregunta, itemId }) => pedirALuna({
+                consulta: pregunta,
+                paraVoz: true,
+                previos: mensajesRef.current.filter(m => !itemId || m.itemId !== itemId),
+                propuestaVista: propuestaRef.current,
+            }),
+            // Sin proveedor no hay nada que confirmar todavía: el «sí» va a luna, que lo pregunta.
+            propuestaActual: () => (propuestaRef.current?.bloqueada ? null : propuestaRef.current),
+            alConfirmar: () => aplicarRef.current({ desdeVoz: true }),
+            alCancelar: () => cancelarRef.current({ desdeVoz: true }),
+            alCortarse: () => {
+                if (gen !== generacionRef.current) return;
+                conexionRef.current = null;
+                setMensajes(m => [...m, sello({ rol: 'error', texto: 'Se cortó la llamada con VECI. Toca Hablar para seguir.' })]);
+                setVoz(null);
+                setVivo('');
+            },
+        });
+        // Colgó o cambió de conversación mientras se conectaba.
+        if (gen !== generacionRef.current) { c.colgar?.(); return; }
+        if (c.cupo) setCupo(c.cupo);
+        if (c.error) {
+            setVoz(null);
+            setMensajes(m => [...m, sello({ rol: 'error', texto: c.error, codigo: c.codigo })]);
+            return;
+        }
+        conexionRef.current = c;
+        if (propuestaRef.current && !propuestaRef.current.bloqueada) c.avisarPropuesta(propuestaRef.current);
+        if (porNombre && primera.trim().length > 1) {
+            setMensajes(m => [...m, sello({ rol: 'user', texto: primera.trim(), voz: true })]);
+            c.preguntarTexto(primera.trim());
+        } else if (porNombre) {
+            c.saludar();
+        }
+        const t = Date.now();
+        setVoz({ estado: 'escuchando', desde: t, limite: c.segundos || 600, silencio: false, ultimo: t });
+    };
+
+    const silenciar = () => {
+        const v = vozRef.current;
+        if (!v) return;
+        conexionRef.current?.silenciar(!v.silencio);
+        setVoz({ ...v, silencio: !v.silencio, ultimo: Date.now() });
+    };
+
+    // El reloj de la llamada: corta al llegar al tope o si nadie habla.
+    const hayVoz = Boolean(voz);
+    useEffect(() => {
+        if (!hayVoz) return undefined;
+        const t = setInterval(() => {
+            const n = Date.now();
+            setAhora(n);
+            const v = vozRef.current;
+            if (!v || v.estado === 'conectando') return;
+            if (n - v.desde >= v.limite * 1000) colgarVoz(`Corté la voz a los ${Math.round(v.limite / 60)} minutos. Toca Hablar para seguir conversando.`);
+            else if ((v.estado === 'escuchando' || v.silencio) && n - v.ultimo >= VOZ_SIN_HABLAR_MS) colgarVoz('Corté la voz porque no escuché nada. Toca Hablar cuando quieras seguir.');
+        }, 1000);
+        return () => clearInterval(t);
+    }, [hayVoz, colgarVoz]);
+
+    const hablarRef = useRef(null);
+    hablarRef.current = hablar;
+    const colgarRef = useRef(null);
+    colgarRef.current = () => colgarVoz();
+
+    // ── Manos libres ─────────────────────────────────────────────────────
+    // Escucha el nombre solo con esta pantalla a la vista y sin llamada en curso.
+    // Eso lo hace el navegador, gratis; la llamada (que cuesta) se abre al oírlo.
+    useEffect(() => {
+        const alCambiar = () => setVisible(document.visibilityState === 'visible');
+        document.addEventListener('visibilitychange', alCambiar);
+        return () => document.removeEventListener('visibilitychange', alCambiar);
+    }, []);
+    useEffect(() => {
+        if (!manosLibres || voz || !online || cargandoChat || dictando || !visible || !hayManosLibres()) {
+            setEsperandoNombre(false);
+            return undefined;
+        }
+        setEsperandoNombre(true);
+        const parar = escucharNombre({
+            alOir: (resto) => { setEsperandoNombre(false); setOido(''); hablarRef.current({ porNombre: true, primera: resto }); },
+            // Lo que va oyendo, unos segundos: así se ve que escucha y cómo escribió el nombre.
+            alEscuchar: (t) => {
+                setOido(String(t || '').trim());
+                clearTimeout(relojOido.current);
+                relojOido.current = setTimeout(() => setOido(''), 6000);
+            },
+            alError: (texto) => {
+                setManosLibres(false);
+                setMensajes(m => [...m, sello({ rol: 'error', texto })]);
+            },
+        });
+        return parar;
+    }, [manosLibres, voz, online, cargandoChat, dictando, visible]);
+
+    const alternarManosLibres = () => {
+        const si = !manosLibres;
+        setManosLibres(si);
+        try { localStorage.setItem('veci_manos_libres', si ? '1' : '0'); } catch { /* sin almacenamiento */ }
+    };
+
+    // Al irse de la app con la voz prendida, se corta: el micrófono no queda escuchando.
+    useEffect(() => {
+        const alOcultar = () => { if (document.visibilityState === 'hidden' && vozRef.current) colgarVoz(); };
+        document.addEventListener('visibilitychange', alOcultar);
+        return () => document.removeEventListener('visibilitychange', alOcultar);
+    }, [colgarVoz]);
 
     // ── Guardar y abrir conversaciones ───────────────────────────────────
     const chatRef = useRef(null);       // la abierta, para descartar respuestas de otra
@@ -173,7 +481,7 @@ const Asistente = () => {
         if (!chatId || cargandoChat || mensajes === cargadosRef.current || !mensajes.some(m => m.rol === 'user')) return undefined;
         const dia = diaDeHoy();
         abiertas.set(clave, { id: chatId, dia, mensajes });
-        porGuardar.current = { clave, dia, datos: { companyId: activeCompanyId, id: chatId, mensajes: mensajes.map(paraGuardar) } };
+        porGuardar.current = { clave, dia, datos: { companyId: activeCompanyId, id: chatId, mensajes: mensajes.filter(m => !m.pendiente).map(paraGuardar) } };
         const t = setTimeout(guardarYa, 1200);
         return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- se guarda cuando cambia la conversación
@@ -203,7 +511,11 @@ const Asistente = () => {
     useEffect(() => {
         if (!activeCompanyId || !userId) return;
         guardarYa();
-        setPropuesta(null);
+        cerrarVeci();
+        let guardado = null;
+        try { guardado = JSON.parse(localStorage.getItem(`veciPedido:${clave}`) || 'null'); } catch { /* ilegible: se empieza sin lista */ }
+        pedidoRef.current = guardado?.tipo === 'crear_pedido' ? guardado : null;
+        setPropuesta(pedidoRef.current);
         const hoy = diaDeHoy();
         const enMemoria = abiertas.get(clave);
         if (enMemoria?.dia === hoy) {
@@ -226,9 +538,10 @@ const Asistente = () => {
 
     const nuevaConversacion = () => {
         guardarYa();
+        cerrarVeci();
         cortarDictado.current?.();
         abiertas.delete(clave);
-        setPropuesta(null);
+        setPropuesta(pedidoRef.current);
         setImagen(null);
         setTexto('');
         setMensajes([]);
@@ -240,7 +553,8 @@ const Asistente = () => {
         setPanel(null);
         if (id === chatId) return;
         guardarYa();
-        setPropuesta(null);
+        cerrarVeci();
+        setPropuesta(pedidoRef.current);
         chatRef.current = id;
         abrir(id);
     };
@@ -248,9 +562,10 @@ const Asistente = () => {
     // Si se borró la que está abierta, se empieza otra sin guardar la borrada.
     const conversacionBorrada = (id) => {
         if (id !== chatId) return;
+        cerrarVeci();
         porGuardar.current = null;
         abiertas.delete(clave);
-        setPropuesta(null);
+        setPropuesta(pedidoRef.current);
         setMensajes([]);
         setChatId(nuevoId());
     };
@@ -270,25 +585,43 @@ const Asistente = () => {
 
     // Acá SÍ se hace, y solo porque la persona confirmó: con el botón o con un "sí".
     // Va por la misma función que usa cada pantalla (ver asistenteEjecutar.js).
-    const aplicarPropuesta = async () => {
-        if (!propuesta || aplicando) return;
+    //
+    // `desdeVoz`: la confirmó hablando (confirmarPropuesta, ver veciMotor.js). El
+    // resultado le vuelve a VECI por la herramienta; si no, se le avisa aparte.
+    const aplicarPropuesta = async ({ desdeVoz = false } = {}) => {
+        const p = propuestaRef.current;
+        if (!p || aplicando) return { success: false, error: 'No hay nada que confirmar.' };
+        if (p.bloqueada) return { success: false, error: p.bloqueada };
         setAplicando(true);
         try {
-            const r = await ejecutarPropuesta(propuesta);
+            const r = await ejecutarPropuesta(p);
             setMensajes(m => [...m, sello(r.success
                 ? { rol: 'ia', texto: r.texto }
                 : { rol: 'error', texto: r.error })]);
-            if (!r.reintentar) setPropuesta(null);
-            if (/recordatorio/.test(propuesta.tipo)) contarParaHoy();
+            if (r.success && p.tipo === 'crear_pedido') guardarPedido(null);
+            // Si queda un pedido en armado (se confirmó otra cosa, o el pedido falló), vuelve a la vista.
+            if (!r.reintentar) { propuestaRef.current = pedidoRef.current; setPropuesta(pedidoRef.current); }
+            if (/recordatorio/.test(p.tipo)) contarParaHoy();
+            if (!desdeVoz) conexionRef.current?.avisar(r.success ? `La persona confirmó la propuesta. Resultado: ${r.texto}` : `La persona confirmó la propuesta, pero no se pudo: ${r.error}`);
+            return r;
         } finally {
             setAplicando(false);
         }
     };
+    aplicarRef.current = aplicarPropuesta;
 
-    const cancelarPropuesta = () => {
-        setPropuesta(null);
-        setMensajes(m => [...m, sello({ rol: 'ia', texto: 'Listo, no hice nada.' })]);
+    // `desdeVoz`: dijo que no hablando (cancelarPropuesta, ver veciMotor.js).
+    const cancelarPropuesta = ({ desdeVoz = false } = {}) => {
+        // Cancelar el pedido en armado es descartar la lista.
+        const eraPedido = propuestaRef.current?.tipo === 'crear_pedido';
+        if (eraPedido) guardarPedido(null);
+        propuestaRef.current = pedidoRef.current;
+        setPropuesta(pedidoRef.current);
+        setMensajes(m => [...m, sello({ rol: 'ia', texto: eraPedido ? 'Listo, descarté la lista del pedido.' : 'Listo, no hice nada.' })]);
+        if (!desdeVoz) conexionRef.current?.avisar(eraPedido ? 'La persona descartó el pedido que se venía armando: no se creó nada.' : 'La persona canceló lo preparado en pantalla: no se hizo nada.');
+        return { success: true };
     };
+    cancelarRef.current = cancelarPropuesta;
 
     const preguntar = async (pregunta) => {
         const q = (pregunta ?? texto).trim();
@@ -298,7 +631,10 @@ const Asistente = () => {
 
         // Con una propuesta en pantalla, un "sí" o un "no" a secas la resuelve acá
         // mismo. Cualquier otra respuesta va a la IA, que la corrige.
-        const corta = propuesta && !imagen ? respuestaCorta(q) : null;
+        // Sin proveedor todavía, el «sí» va a VECI (lo pregunta). Con un pedido en armado,
+        // un «no» suele ser «nada más», no «bórralo»: también va a VECI.
+        let corta = propuesta && !propuesta.bloqueada && !imagen ? respuestaCorta(q) : null;
+        if (corta === 'no' && propuesta?.armando) corta = null;
         if (corta) {
             setTexto('');
             setMensajes(m => [...m, sello({ rol: 'user', texto: q })]);
@@ -316,43 +652,8 @@ const Asistente = () => {
         setMensajes(m => [...m, sello({ rol: 'user', texto: consulta, imagen: foto?.dataUrl })]);
         setPensando(true);
 
-        // Una conversación retomada de otro día: lo de entonces puede haber cambiado.
-        const hoy = diaDeHoy();
-        const anteriores = mensajes.slice(-MAX_HISTORIAL);
-        const desde = anteriores.map(m => (m.en ? formatInCompanyTime(m.en, zona, 'yyyy-MM-dd') : hoy)).find(d => d < hoy);
-
         try {
-            const r = await fetch('/api/ai/consultar', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({
-                    companyId: activeCompanyId,
-                    pregunta: consulta,
-                    imagen: foto?.dataUrl || null,
-                    currency: currentCurrency,
-                    // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
-                    // no perderse a mitad de un pedido. Si había una propuesta sin
-                    // confirmar, va también: "sí, pero a $1.500" se refiere a esa.
-                    historial: [
-                        ...(desde ? [{
-                            role: 'assistant',
-                            content: `[Esta conversación viene de antes: empezó el ${desde}. Lo que se dijo esos días puede estar desactualizado; si hace falta una cifra, vuelve a consultarla.]`,
-                        }] : []),
-                        ...anteriores.map(m => ({
-                            role: m.rol === 'user' ? 'user' : 'assistant',
-                            content: m.texto,
-                        })),
-                        ...(propuesta ? [{
-                            role: 'assistant',
-                            content: `[Propuesta en pantalla, SIN confirmar. La persona no la confirmó: si pide un cambio, prepárala de nuevo. ${JSON.stringify({ tipo: propuesta.tipo, filas: propuesta.filas || propuesta.campos, items: propuesta.items }).slice(0, 2500)}]`,
-                        }] : []),
-                    ],
-                }),
-            });
-            const data = await r.json();
-
-            if (data?.cupo) setCupo(data.cupo);
+            const data = await pedirALuna({ consulta, foto, previos: mensajes, propuestaVista: propuesta });
             if (chatRef.current !== deEsta) return;   // se cambió de conversación mientras pensaba
 
             if (!data?.success) {
@@ -368,11 +669,10 @@ const Asistente = () => {
                     reportes: data.reportes || [],
                 })]);
                 // El modelo propone; lo confirma la persona en la tarjeta de abajo.
-                // Nada se hizo todavía.
-                setPropuesta(data.propuesta || null);
+                // Nada se hizo todavía. Con una llamada en curso, la voz lo sabe para el «sí».
+                mostrarPropuesta(data.propuesta || null);
+                if (data.propuesta && !data.propuesta.bloqueada) conexionRef.current?.avisarPropuesta(data.propuesta);
             }
-        } catch (e) {
-            if (chatRef.current === deEsta) setMensajes(m => [...m, sello({ rol: 'error', texto: 'No se pudo conectar: ' + e.message })]);
         } finally {
             setPensando(false);
         }
@@ -388,13 +688,23 @@ const Asistente = () => {
             <div className="flex items-center gap-1 pb-3 border-b border-[var(--glass-border)]">
                 <Sparkles size={20} className="text-[var(--color-primary)] shrink-0 mr-1" />
                 <div className="flex-1 min-w-0">
-                    <h1 className="text-lg font-bold text-[var(--color-text)] truncate">Asistente</h1>
+                    <h1 className="text-lg font-bold text-[var(--color-text)] truncate">VECI</h1>
                     {cupo && (
                         <p className={`text-[11px] font-medium truncate ${cupo.avisar ? 'text-amber-400' : 'text-[var(--color-text-muted)]'}`}>
                             {cupo.restantes.toLocaleString('es-CL')} consultas este mes
                         </p>
                     )}
                 </div>
+                {/* Hablar con VECI: en la misma conversación, con interrupciones. */}
+                {hayVozVeci() && (
+                    <button type="button" onClick={() => hablar()} disabled={!online || cargandoChat}
+                        className={`relative h-11 w-11 shrink-0 flex items-center justify-center rounded-xl disabled:opacity-40 ${voz
+                            ? 'bg-red-500/15 text-red-400 hover:bg-red-500/25'
+                            : 'text-[var(--color-primary)] hover:bg-[var(--glass-bg)]'}`}
+                        title={voz ? 'Colgar' : 'Hablar con VECI'} aria-label={voz ? 'Colgar' : 'Hablar con VECI'}>
+                        {voz ? <PhoneOff size={20} /> : <AudioLines size={20} />}
+                    </button>
+                )}
                 <button type="button" onClick={nuevaConversacion} disabled={aplicando || cargandoChat}
                     className={botonCabecera} title="Nueva conversación" aria-label="Nueva conversación">
                     <MessageSquarePlus size={20} />
@@ -467,9 +777,15 @@ const Asistente = () => {
                             </button>
                         )}
                         <p className="text-sm text-[var(--color-text-muted)]">
-                            Pregúntame lo que quieras de tu negocio, o pídeme que haga algo.
+                            Soy VECI. Pregúntame lo que quieras de tu negocio, o pídeme que haga algo.
                             <br />
                             También te recuerdo cosas: «recuérdame el viernes pagar la luz».
+                            {hayVozVeci() && (
+                                <>
+                                    <br />
+                                    Si prefieres, háblame: toca <AudioLines size={14} className="inline -mt-0.5" /> arriba.
+                                </>
+                            )}
                         </p>
                         <div className="flex flex-wrap gap-2 justify-center">
                             {SUGERENCIAS.map(s => (
@@ -487,7 +803,7 @@ const Asistente = () => {
                 )}
 
                 {mensajes.map((m, i) => (
-                    <div key={i} className={`flex ${m.rol === 'user' ? 'justify-end' : 'justify-start'}`}>
+                    <div key={i} data-rol={m.rol} data-voz={m.voz ? '1' : undefined} className={`flex ${m.rol === 'user' ? 'justify-end' : 'justify-start'}`}>
                         <div className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words ${
                             m.rol === 'user'
                                 ? 'bg-[var(--color-primary)] text-[var(--color-on-primary)] font-medium'
@@ -508,7 +824,10 @@ const Asistente = () => {
                                     <ImagePlus size={12} /> Con una foto (no se guarda)
                                 </span>
                             )}
-                            {m.rol === 'ia' ? conNegrita(m.texto) : m.texto}
+                            {m.voz && m.rol === 'user' && <Mic size={12} className="inline mr-1 -mt-0.5 opacity-70" aria-label="Lo dijo hablando" />}
+                            {m.pendiente
+                                ? <span className="animate-pulse">…</span>
+                                : m.rol === 'ia' ? conNegrita(m.texto) : m.texto}
                             {m.reportes?.length > 0 && (
                                 <div className="mt-2 pt-2 border-t border-[var(--glass-border)] text-[11px] text-[var(--color-text-muted)]">
                                     Consultó: {m.reportes.join(', ')}
@@ -518,7 +837,16 @@ const Asistente = () => {
                     </div>
                 ))}
 
-                {pensando && (
+                {/* Lo que VECI va diciendo, mientras lo dice. */}
+                {vivo && (
+                    <div className="flex justify-start" data-prueba="vivo">
+                        <div className="max-w-[85%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words bg-[var(--glass-bg)] border border-[var(--glass-border)] text-[var(--color-text)] opacity-80">
+                            {vivo}
+                        </div>
+                    </div>
+                )}
+
+                {pensando && !voz && (
                     <div className="flex justify-start">
                         <div className="flex items-center gap-2 bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-xl px-3.5 py-2.5 text-sm text-[var(--color-text-muted)]">
                             <Loader2 size={14} className="animate-spin" />
@@ -579,7 +907,7 @@ const Asistente = () => {
                             {propuesta.items.map((it, i) => (
                                 <div key={i} className={`flex items-baseline gap-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
                                     <span className="flex-1 min-w-0 break-words text-[var(--color-text)]">{it.nombre}</span>
-                                    <span className="shrink-0 text-[var(--color-text-muted)]">{it.cantidad} × {it.costo}</span>
+                                    <span className="shrink-0 text-right text-[var(--color-text-muted)]">{it.cantidad} × {it.costo}{it.total ? <> = <b className="text-[var(--color-text)]">{it.total}</b></> : null}</span>
                                 </div>
                             ))}
                         </div>
@@ -595,10 +923,14 @@ const Asistente = () => {
                         </div>
                     )}
 
+                    {propuesta.bloqueada && (
+                        <p data-prueba="bloqueada" className="text-xs font-medium text-amber-400">{propuesta.bloqueada}</p>
+                    )}
+
                     <div className="flex gap-2">
                         <button
                             onClick={aplicarPropuesta}
-                            disabled={aplicando || pensando}
+                            disabled={aplicando || pensando || Boolean(propuesta.bloqueada)}
                             className={`flex-1 min-h-11 font-bold rounded-lg py-2 text-sm hover:opacity-90 transition-opacity disabled:opacity-50 ${propuesta.peligro
                                 ? 'bg-red-600 text-white' : 'bg-[var(--color-primary)] text-[var(--color-on-primary)]'}`}
                         >
@@ -609,14 +941,61 @@ const Asistente = () => {
                             disabled={aplicando}
                             className="min-h-11 px-4 rounded-lg border border-[var(--glass-border)] text-sm text-[var(--color-text-muted)] hover:text-[var(--color-text)] transition-colors disabled:opacity-50"
                         >
-                            Cancelar
+                            {propuesta.tipo === 'crear_pedido' ? 'Descartar' : 'Cancelar'}
                         </button>
                     </div>
                 </div>
             )}
 
+            {/* La llamada con VECI: estado, tiempo, silenciar y colgar. */}
+            {voz && (
+                <div data-prueba="llamada" className="mt-3 flex items-center gap-3 rounded-xl border border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 px-3 py-2">
+                    <span className={`h-3 w-3 shrink-0 rounded-full ${voz.silencio ? 'bg-[var(--color-text-muted)]'
+                        : voz.estado === 'hablando' ? 'bg-[var(--color-primary)] animate-pulse'
+                            : voz.estado === 'escuchando' ? 'bg-green-500 animate-pulse' : 'bg-amber-400 animate-pulse'}`} />
+                    <div className="flex-1 min-w-0">
+                        <p className="text-sm font-semibold text-[var(--color-text)] truncate">
+                            {voz.silencio ? 'Micrófono silenciado' : ESTADO_VOZ[voz.estado] || 'Conectando…'}
+                        </p>
+                        <p className="text-[11px] text-[var(--color-text-muted)] truncate">
+                            {voz.estado === 'conectando' ? 'Un momento' : `${reloj(Math.max(0, ahora - voz.desde) / 1000)} · puedes interrumpirla cuando quieras`}
+                        </p>
+                    </div>
+                    <button type="button" onClick={silenciar} disabled={voz.estado === 'conectando'}
+                        className="h-11 w-11 shrink-0 flex items-center justify-center rounded-xl border border-[var(--glass-border)] text-[var(--color-text-muted)] hover:text-[var(--color-text)] disabled:opacity-40"
+                        title={voz.silencio ? 'Activar el micrófono' : 'Silenciar el micrófono'} aria-label={voz.silencio ? 'Activar el micrófono' : 'Silenciar el micrófono'}>
+                        {voz.silencio ? <MicOff size={18} /> : <Mic size={18} />}
+                    </button>
+                    <button type="button" onClick={() => colgarVoz()}
+                        className="min-h-11 px-3 shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-red-600 text-white text-sm font-bold hover:opacity-90">
+                        <PhoneOff size={16} /> Colgar
+                    </button>
+                </div>
+            )}
+
             {/* Entrada */}
             <div className="pt-3 border-t border-[var(--glass-border)] space-y-2">
+                {/* Manos libres: llamarla diciendo «VECI». */}
+                {hayManosLibres() && hayVozVeci() && !voz && (
+                    <div className="flex items-center gap-2">
+                        <button type="button" role="switch" aria-checked={manosLibres} onClick={alternarManosLibres} disabled={!online}
+                            data-prueba="manos-libres"
+                            className={`min-h-11 shrink-0 inline-flex items-center gap-2 px-3 rounded-xl border text-sm font-semibold disabled:opacity-40 ${manosLibres
+                                ? 'border-[var(--color-primary)]/50 bg-[var(--color-primary)]/10 text-[var(--color-primary)]'
+                                : 'border-[var(--glass-border)] text-[var(--color-text-muted)] hover:text-[var(--color-text)]'}`}>
+                            <Ear size={16} />
+                            Manos libres
+                            <span className={`relative h-5 w-9 rounded-full transition-colors ${manosLibres ? 'bg-[var(--color-primary)]' : 'bg-[var(--glass-border)]'}`}>
+                                <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${manosLibres ? 'left-[18px]' : 'left-0.5'}`} />
+                            </span>
+                        </button>
+                        <p className="min-w-0 text-xs text-[var(--color-text-muted)] truncate">
+                            {!manosLibres ? 'Llámala diciendo «VECI»'
+                                : esperandoNombre ? <span className="inline-flex items-center gap-1.5 min-w-0"><span className="h-2 w-2 shrink-0 rounded-full bg-green-500 animate-pulse" /><span className="truncate" data-prueba="oido">{oido ? `Oí: «${oido}»` : 'Di «VECI» y tu pregunta'}</span></span>
+                                    : 'En pausa'}
+                        </p>
+                    </div>
+                )}
                 {/* Foto adjunta, con opción de sacarla antes de enviar */}
                 {imagen && (
                     <div className="flex items-center gap-3 bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-xl p-2">
@@ -666,7 +1045,7 @@ const Asistente = () => {
 
                     {/* El micrófono solo aparece si el navegador puede dictar: mejor
                         que no esté a que esté y falle al apretarlo. */}
-                    {hayDictado() && !dictadoRoto && (
+                    {hayDictado() && !dictadoRoto && !voz && (
                         <button
                             onClick={alternarDictado}
                             disabled={pensando || !online}
@@ -698,8 +1077,10 @@ const Asistente = () => {
                         }}
                         placeholder={
                             !online ? 'Sin conexión'
-                                : dictando ? 'Escuchando… habla tranquilo'
+                                : voz ? 'También puedes escribirle'
+                                    : dictando ? 'Escuchando… habla tranquilo'
                                     : imagen ? 'Pregunta algo sobre la imagen (o envía sin texto)'
+                                        : propuesta?.armando ? (propuesta.bloqueada ? 'Dime qué más compraste o a quién es el pedido' : 'Dime qué más compraste, o «sí» para crearlo')
                                         : propuesta ? 'Responde sí o no, o dime qué cambiar'
                                             : 'Escribe tu pregunta o lo que quieres hacer'
                         }

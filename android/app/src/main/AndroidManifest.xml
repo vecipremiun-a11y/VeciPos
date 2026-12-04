@@ -40,6 +40,14 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
+    <!-- Micrófono: hablar con VECI (la asistente, vía WebRTC con OpenAI Realtime).
+         Capacitor lo pide recién cuando la persona toca «Hablar»
+         (BridgeWebChromeClient.onPermissionRequest). required=false: sin micrófono
+         se le escribe igual. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
     <!-- Impresora térmica Bluetooth (ESC/POS). Android 12+ usa los permisos
          nuevos; en versiones anteriores se necesitan los clásicos + ubicación
          para poder descubrir dispositivos. required=false: la app funciona

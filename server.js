@@ -41,6 +41,7 @@ import adminActionsHandler from './api/admin/actions.js';
 import dataActionsHandler from './api/data/actions.js';
 import pingHandler from './api/ping.js';
 import aiConsultarHandler from './api/ai/consultar.js';
+import aiVeciHandler from './api/ai/veci.js';
 import aiResumenHandler from './api/ai/resumen.js';
 import aiFacturaPedidoHandler from './api/ai/factura-pedido.js';
 import aiPublicidadHandler from './api/ai/publicidad.js';
@@ -88,6 +89,12 @@ app.all('/api/ping', async (req, res) => {
 // sirve Express igual que el resto.
 app.all('/api/ai/consultar', async (req, res) => {
     try { return await aiConsultarHandler(req, res); }
+    catch (error) { return res.status(500).json({ success: false, error: error.message }); }
+});
+
+// VECI en vivo (Realtime): abre la sesión, ejecuta las herramientas, anota el uso.
+app.all('/api/ai/veci', async (req, res) => {
+    try { return await aiVeciHandler(req, res); }
     catch (error) { return res.status(500).json({ success: false, error: error.message }); }
 });
 

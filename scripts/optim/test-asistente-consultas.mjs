@@ -198,7 +198,7 @@ try {
     r = await c('utilidad', { desde: '2026-12-01', hasta: '2026-12-31', agrupar: ['producto'] });
     check('utilidad por producto', r.filas[0].producto === 'Yogur' && r.filas[0].utilidad === 981 && r.filas[0].unidades === 10, JSON.stringify(r.filas));
     const f = await fichaProducto(db, 'acme', { productoId: 1 }, { hoy: HOY });
-    check('ficha: 10 en 30 días, 14 en 90', f.ventas.unidades_30_dias === 10 && f.ventas.unidades_90_dias === 14 && f.ventas.ultima_venta === '2026-12-01', JSON.stringify(f.ventas));
+    check('ficha: 10 en 30 días, 14 desde el inicio, con la primera y la última venta', f.ventas.unidades_30_dias === 10 && f.ventas.unidades_desde_el_inicio === 14 && f.ventas.primera_venta === '2026-10-01' && f.ventas.ultima_venta === '2026-12-01', JSON.stringify(f.ventas));
     check('ficha de un producto de otra empresa: no', Boolean((await fichaProducto(db, 'acme', { productoId: 3 }, { hoy: HOY })).error));
     const bol = await verDocumento(db, 'acme', { tipo: 'boleta', numero: 1 }, { tz: TZ });
     check('ver boleta: productos, vendedor y su devolución', bol.items.length === 3 && bol.vendedor === 'Mayra' && bol.devoluciones[0].total === 1190, JSON.stringify(bol).slice(0, 300));

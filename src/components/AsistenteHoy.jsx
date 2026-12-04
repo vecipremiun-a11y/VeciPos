@@ -315,7 +315,7 @@ const Tarjeta = () => {
                             onClick={() => navigate('/asistente')}
                             className="min-h-10 px-3 rounded-xl border border-[var(--glass-border)] inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
                         >
-                            <MessageCircle size={14} /> Preguntar al asistente
+                            <MessageCircle size={14} /> Preguntar a VECI
                         </button>
                     </div>
                 </div>

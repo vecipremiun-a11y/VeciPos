@@ -21,7 +21,53 @@ export const TOPE_POR_MIN = 10;     // nadie escribe 10 preguntas en un minuto
 //
 // El resumen del día no lo pide el cliente: lo escribe el sistema. Se registra
 // (para ver el costo real) pero no descuenta de sus 2.000 consultas.
-export const CREDITOS = { consulta: 1, foto: 3, resumen: 0 };
+//
+// La voz de VECI (Realtime) todavía no descuenta: Kevin decide cómo cobrarla con lo
+// que se mida (3-dic-2026). Mientras tanto la frena VOZ_MINUTOS_MES.
+export const CREDITOS = { consulta: 1, foto: 3, resumen: 0, voz: 0, veci_abrir: 0 };
+
+// Tope de voz por sucursal y mes mientras se mide. Provisorio: lo fija Kevin
+// cuando decida el cobro.
+export const VOZ_MINUTOS_MES = 60;
+
+// Precios oficiales por millón de tokens (developers.openai.com/api/docs/pricing,
+// revisados el 3-dic-2026). La transcripción de lo que dice la persona se cobra
+// aparte, por minuto.
+export const PRECIOS = {
+    'gpt-5.6-luna': { texto: { entrada: 0.20, cache: 0.02, salida: 1.20 } },
+    'gpt-realtime-2.1': {
+        texto: { entrada: 4, cache: 0.40, salida: 24 },
+        audio: { entrada: 32, cache: 0.40, salida: 64 },
+        imagen: { entrada: 5, cache: 0.50 },
+    },
+    'gpt-realtime-2.1-mini': {
+        texto: { entrada: 0.60, cache: 0.06, salida: 2.40 },
+        audio: { entrada: 10, cache: 0.30, salida: 20 },
+        imagen: { entrada: 0.80, cache: 0.08 },
+    },
+};
+export const TRANSCRIPCION_USD_MIN = 0.003;   // gpt-4o-mini-transcribe
+
+/**
+ * Lo que costó, en dólares.
+ *
+ * `uso` trae los totales (input incluye lo que salió de caché) y, en Realtime, el
+ * detalle de audio e imagen. El texto es lo que queda.
+ */
+export function costoDe(uso = {}, modelo = 'gpt-5.6-luna', segundos = 0) {
+    const p = PRECIOS[modelo] || PRECIOS['gpt-5.6-luna'];
+    const a = uso.audio || {};
+    const im = uso.imagen || {};
+    const n = (v) => Math.max(0, Number(v) || 0);
+    const textoCache = n(uso.cached) - n(a.cached) - n(im.cached);
+    const textoEntrada = n(uso.input) - n(a.input) - n(im.input) - textoCache;
+    const textoSalida = n(uso.output) - n(a.output);
+    // Antes de esto se cobraba la caché dos veces: `input` ya la incluye.
+    let usd = n(textoEntrada) * p.texto.entrada + n(textoCache) * p.texto.cache + n(textoSalida) * p.texto.salida;
+    if (p.audio) usd += n(n(a.input) - n(a.cached)) * p.audio.entrada + n(a.cached) * p.audio.cache + n(a.output) * p.audio.salida;
+    if (p.imagen) usd += n(n(im.input) - n(im.cached)) * p.imagen.entrada + n(im.cached) * p.imagen.cache;
+    return usd / 1e6 + (n(segundos) / 60) * TRANSCRIPCION_USD_MIN;
+}
 
 /**
  * El mes en horario chileno, como 'YYYY-MM'.
@@ -168,20 +214,56 @@ export async function estadoCupo(turso, companyId) {
  * de márgenes del plan es una estimación, esto va a ser el dato real con el que
  * revisar si los US$ 10 y las 2.000 consultas siguen dando.
  */
-export async function registrarConsumo(turso, { companyId, userId, kind = 'consulta', uso = {} }) {
+export async function registrarConsumo(turso, { companyId, userId, kind = 'consulta', uso = {}, modelo = 'gpt-5.6-luna', segundos = null }) {
     const creditos = CREDITOS[kind] ?? 1;
-    // Precios oficiales de gpt-5.6-luna por millón de tokens.
-    const costo = ((uso.cached || 0) * 0.02 + (uso.input || 0) * 0.20 + (uso.output || 0) * 1.20) / 1e6;
+    const costo = costoDe(uso, modelo, segundos || 0);
+    const base = [
+        companyId, userId ?? null, kind, creditos, periodoActual(),
+        uso.input || 0, uso.cached || 0, uso.output || 0,
+        costo, new Date().toISOString(),
+    ];
+    // Los segundos de voz y el detalle (audio, imagen, modelo) van en columnas de la
+    // 0044. Sin ella se guarda igual, sin esos dos datos: nada se rompe.
+    const detalle = modelo !== 'gpt-5.6-luna' || segundos
+        ? JSON.stringify({ modelo, audio: uso.audio || null, imagen: uso.imagen || null })
+        : null;
+    if (detalle) {
+        try {
+            await turso.execute({
+                sql: `INSERT INTO ai_usage
+                        (company_id, user_id, kind, credits, period,
+                         input_tokens, cached_tokens, output_tokens, cost_usd, created_at, seconds, detail)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                args: [...base, segundos ?? null, detalle],
+            });
+            return { creditos, costo };
+        } catch (e) {
+            if (!/no such column|has no column/i.test(e.message)) throw e;
+        }
+    }
     await turso.execute({
         sql: `INSERT INTO ai_usage
                 (company_id, user_id, kind, credits, period,
                  input_tokens, cached_tokens, output_tokens, cost_usd, created_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-            companyId, userId ?? null, kind, creditos, periodoActual(),
-            uso.input || 0, uso.cached || 0, uso.output || 0,
-            costo, new Date().toISOString(),
-        ],
+        args: base,
     });
     return { creditos, costo };
+}
+
+/**
+ * Minutos de voz usados este mes por la sucursal. Sin la columna (antes de la 0044)
+ * no hay cómo contarlos: se devuelve 0 y el tope lo pone cada llamada (10 minutos).
+ */
+export async function minutosDeVoz(turso, companyId) {
+    try {
+        const r = await turso.execute({
+            sql: "SELECT COALESCE(SUM(seconds), 0) AS s FROM ai_usage WHERE company_id = ? AND period = ? AND kind = 'voz'",
+            args: [companyId, periodoActual()],
+        });
+        return Number(r.rows[0]?.s || 0) / 60;
+    } catch (e) {
+        if (/no such column|has no column/i.test(e.message)) return 0;
+        throw e;
+    }
 }

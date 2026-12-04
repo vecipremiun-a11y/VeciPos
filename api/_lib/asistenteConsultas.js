@@ -575,10 +575,40 @@ function horaLocalSQL(col, tz) {
 class Pedido extends Error {}
 const exigir = (cond, mensaje) => { if (!cond) throw new Pedido(mensaje); };
 
+/**
+ * Lo que un modelo pide «a su manera» y se entiende sin dudas. Probando VECI con
+ * Realtime (3-dic-2026), el modelo chico mandaba la fecha como filtro («fecha igual
+ * 2026-12-03») y el orden con signo («-utilidad») o como objeto: cada error era una
+ * vuelta más, y a veces terminaba diciendo que no había datos.
+ */
+function normalizar(params, x) {
+    const p = { ...(params || {}) };
+    if (p.ordenar && typeof p.ordenar === 'object') {
+        if (typeof p.ordenar.ascendente === 'boolean') p.ascendente = p.ordenar.ascendente;
+        p.ordenar = typeof p.ordenar.campo === 'string' ? p.ordenar.campo : null;
+    }
+    if (typeof p.ordenar === 'string' && /^[-+]/.test(p.ordenar)) {
+        p.ascendente = p.ordenar.startsWith('+');
+        p.ordenar = p.ordenar.slice(1);
+    }
+    // La fecha va en desde/hasta. Solo si el tema no tiene un campo con ese nombre.
+    if (x.fecha && Array.isArray(p.filtros)) {
+        const OP = { igual: (v) => { p.desde = v; p.hasta = v; }, mayor_igual: (v) => { p.desde = v; }, mayor: (v) => { p.desde = masDias(v, 1); }, menor_igual: (v) => { p.hasta = v; }, menor: (v) => { p.hasta = masDias(v, -1); } };
+        p.filtros = p.filtros.filter((f) => {
+            const v = String(f?.valor ?? '').slice(0, 10);
+            if (!f || Object.hasOwn(x.campos, f.campo) || !/^(fecha|dia|day|date)/i.test(String(f.campo)) || !FECHA.test(v) || !Object.hasOwn(OP, f.operador)) return true;
+            OP[f.operador](v);
+            return false;
+        });
+    }
+    return p;
+}
+
 function armar(params, companyId, tz) {
-    const { tema, desde = null, hasta = null, agrupar = [], filtros = [], ordenar = null, ascendente = false, limite = null } = params || {};
-    const x = Object.hasOwn(TEMAS, tema) ? TEMAS[tema] : null;
-    exigir(x, `No existe el tema "${tema}". Los temas son: ${Object.keys(TEMAS).join(', ')}.`);
+    const x = Object.hasOwn(TEMAS, params?.tema) ? TEMAS[params.tema] : null;
+    exigir(x, `No existe el tema "${params?.tema}". Los temas son: ${Object.keys(TEMAS).join(', ')}.`);
+    const p = normalizar(params, x);
+    const { tema, desde = null, hasta = null, agrupar = [], filtros = [], ordenar = null, ascendente = false, limite = null, saltar = null } = p;
     exigir(!desde || FECHA.test(desde), 'La fecha "desde" va como AAAA-MM-DD o null.');
     exigir(!hasta || FECHA.test(hasta), 'La fecha "hasta" va como AAAA-MM-DD o null.');
     exigir(!desde || !hasta || desde <= hasta, 'La fecha "desde" es posterior a "hasta".');
@@ -656,6 +686,9 @@ function armar(params, companyId, tz) {
 
     let columnas;
     let tope;
+    // Paginar: sin esto un listado largo se veía solo hasta la fila 60 (Kevin, 3-dic-2026:
+    // «que tenga acceso a todo»). Los totales siempre son sobre todo, con o sin páginas.
+    const salto = Math.min(Math.max(parseInt(saltar, 10) || 0, 0), 1_000_000);
     if (grupos.length) {
         columnas = [...grupos.map((g) => `${g.sql} AS "${g.nombre}"`), ...metricas];
         tope = Math.min(Math.max(parseInt(limite, 10) || 30, 1), MAX_GRUPOS);
@@ -701,7 +734,7 @@ function armar(params, companyId, tz) {
     const porGrupo = grupos.length ? ` GROUP BY ${grupos.map((_, i) => i + 1).join(', ')}` : '';
 
     const consultas = [
-        { sql: `SELECT ${columnas.join(', ')} FROM ${desdeFilas} WHERE ${W}${porGrupo} ORDER BY ${orden} LIMIT ${tope}`, args },
+        { sql: `SELECT ${columnas.join(', ')} FROM ${desdeFilas} WHERE ${W}${porGrupo} ORDER BY ${orden} LIMIT ${tope}${salto ? ` OFFSET ${salto}` : ''}`, args },
         {
             sql: `SELECT COUNT(*) AS registros, ${metricas.join(', ')}${D ? `, MIN(${D}) AS primer_dia, MAX(${D}) AS ultimo_dia` : ''} FROM ${desdeTotal} WHERE ${W}`,
             args,
@@ -710,7 +743,7 @@ function armar(params, companyId, tz) {
     if (grupos.length) {
         consultas.push({ sql: `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${desdeFilas} WHERE ${W} GROUP BY ${grupos.map((g) => g.sql).join(', ')})`, args });
     }
-    return { x, consultas, grupos, tope, usaFecha };
+    return { x, consultas, grupos, tope, usaFecha, salto, p };
 }
 
 const conTope = (promesa, ms = TOPE_MS) => {
@@ -720,6 +753,18 @@ const conTope = (promesa, ms = TOPE_MS) => {
         new Promise((_, no) => { reloj = setTimeout(() => no(new Pedido('La consulta tardó demasiado. Prueba con un período más corto o un filtro.')), ms); }),
     ]).finally(() => clearTimeout(reloj));
 };
+
+/**
+ * Pesos sin centavos: 146596.64 → 146597. Probando VECI con Realtime (3-dic-2026) el
+ * modelo chico leyó «146596.64» como «146.596.640 pesos». En CLP no hay centavos, y
+ * así es como hay que decirlo igual. Solo números de 100 para arriba con decimales:
+ * 1,5 kg y un 23,4 % quedan como están.
+ */
+export function redondearPesos(valor) {
+    if (Array.isArray(valor)) return valor.map(redondearPesos);
+    if (valor && typeof valor === 'object') return Object.fromEntries(Object.entries(valor).map(([k, v]) => [k, redondearPesos(v)]));
+    return typeof valor === 'number' && !Number.isInteger(valor) && Math.abs(valor) >= 100 ? Math.round(valor) : valor;
+}
 
 /** Recorta por FILAS completas (nunca a mitad de un dato) y dice cuántas quedaron. */
 function recortar(filas, tope = MAX_CARACTERES) {
@@ -733,7 +778,7 @@ function recortar(filas, tope = MAX_CARACTERES) {
     return salida;
 }
 
-export async function consultar(turso, companyId, params, { tz = TZ_DEFECTO } = {}) {
+export async function consultar(turso, companyId, params, { tz = TZ_DEFECTO, moneda = 'CLP' } = {}) {
     let plan;
     try {
         plan = armar(params, companyId, tz);
@@ -752,15 +797,18 @@ export async function consultar(turso, companyId, params, { tz = TZ_DEFECTO } = 
     for (const k of plan.x.json || []) {
         for (const f of filas) { try { f[k] = JSON.parse(f[k]); } catch { f[k] = null; } }
     }
-    filas = recortar(limpiarParaIA(filas).datos);
-    const totales = { ...r[1].rows[0] };
+    const pesos = moneda === 'CLP' ? redondearPesos : (x) => x;
+    filas = recortar(pesos(limpiarParaIA(filas).datos));
+    const totales = pesos({ ...r[1].rows[0] });
     const disponibles = plan.grupos.length ? Number(r[2].rows[0]?.n || 0) : Number(totales.registros || 0);
     return {
         tema: params.tema,
-        periodo: plan.usaFecha ? { desde: params.desde || 'el inicio', hasta: params.hasta || 'hoy' } : 'todo lo que hay',
+        periodo: plan.usaFecha ? { desde: plan.p.desde || 'el inicio', hasta: plan.p.hasta || 'hoy' } : 'todo lo que hay',
         totales,
         filas,
-        mostrando: filas.length < disponibles ? `${filas.length} de ${disponibles}` : `las ${disponibles}`,
+        mostrando: plan.salto ? `de la ${plan.salto + 1} a la ${plan.salto + filas.length}, de ${disponibles}`
+            : filas.length < disponibles ? `${filas.length} de ${disponibles}` : `las ${disponibles}`,
+        ...(plan.salto + filas.length < disponibles ? { siguiente_pagina: { saltar: plan.salto + filas.length } } : {}),
     };
 }
 
@@ -789,9 +837,13 @@ export async function fichaProducto(turso, companyId, { productoId }, { hoy }) {
             sql: `SELECT ROUND(SUM(CASE WHEN day >= ? THEN total_quantity ELSE 0 END), 3) AS unidades_30_dias,
                          ROUND(SUM(CASE WHEN day >= ? THEN total_revenue ELSE 0 END)) AS vendido_30_dias,
                          ROUND(SUM(CASE WHEN day >= ? THEN total_profit ELSE 0 END)) AS utilidad_30_dias,
-                         ROUND(SUM(total_quantity), 3) AS unidades_90_dias, MAX(CASE WHEN total_quantity > 0 THEN day END) AS ultima_venta
-                  FROM product_daily_profit WHERE company_id = ? AND product_id = ? AND day >= ?`,
-            args: [masDias(hoy, -30), masDias(hoy, -30), masDias(hoy, -30), companyId, id, masDias(hoy, -90)],
+                         ROUND(SUM(total_quantity), 3) AS unidades_desde_el_inicio, ROUND(SUM(total_revenue)) AS vendido_desde_el_inicio,
+                         ROUND(SUM(total_profit)) AS utilidad_desde_el_inicio,
+                         MIN(CASE WHEN total_quantity > 0 THEN day END) AS primera_venta, MAX(CASE WHEN total_quantity > 0 THEN day END) AS ultima_venta
+                  FROM product_daily_profit WHERE company_id = ? AND product_id = ?`,
+            // Toda la historia del producto, no solo 90 días (Kevin, 3-dic-2026). Es un
+            // resumen por día: un producto tiene a lo más una fila por día vendido.
+            args: [masDias(hoy, -30), masDias(hoy, -30), masDias(hoy, -30), companyId, id],
         },
         { sql: 'SELECT COALESCE(alias_code, alias_text) AS codigo FROM product_supplier_aliases WHERE company_id = ? AND product_id = ? LIMIT 10', args: a },
     ], 'read');
