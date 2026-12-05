@@ -55,6 +55,11 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
     const [method, setMethod] = useState(null);
     const [amountPaid, setAmountPaid] = useState('');
     const [observations, setObservations] = useState('');
+    // Cuenta de destino de una transferencia: además del texto «Banco - Titular»
+    // (que va en observations, como siempre), se guarda su número. Así Fondos
+    // sabe a qué cuenta llegó aunque después se renombre o haya dos con el mismo
+    // banco y titular (Kevin, 4-dic-2026).
+    const [transferAccountId, setTransferAccountId] = useState(null);
     const [selectedTerminal, setSelectedTerminal] = useState(null); // nombre del datáfono
     const [authCode, setAuthCode] = useState(''); // Código de autorización impreso en el recibo
 
@@ -90,6 +95,7 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
             setMethod(null);
             setAmountPaid('');
             setObservations('');
+            setTransferAccountId(null);
             setSelectedTerminal(null);
             setAuthCode('');
             setMixedPayments([]);
@@ -193,6 +199,20 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
             // To keep user friendly, let's just remove it. The user will see "Por cobrar" increase.
             setMixedPayments(newPayments);
         }
+    };
+
+    // Elegir la cuenta de una transferencia: el texto de siempre + su número.
+    const textoCuenta = (a) => `${a.bank_name} - ${a.owner_name}`;
+    const elegirCuenta = (id) => {
+        const a = bankAccounts.find(x => String(x.id) === String(id));
+        setTransferAccountId(a ? a.id : null);
+        setObservations(a ? textoCuenta(a) : '');
+    };
+    const elegirCuentaFila = (rowId, id) => {
+        const a = bankAccounts.find(x => String(x.id) === String(id));
+        setMixedPayments(mixedPayments.map(p => (
+            p.id === rowId ? { ...p, account: a ? textoCuenta(a) : '', accountId: a ? a.id : null } : p
+        )));
     };
 
     const updatePaymentRow = (id, field, value) => {
@@ -353,12 +373,19 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                 }
             }
 
+            // El número de la cuenta solo si calza con el texto elegido (observations
+            // también es el cuadro de notas de los otros medios).
+            const cuenta = method === 'Transferencia'
+                ? bankAccounts.find(a => String(a.id) === String(transferAccountId))
+                : null;
+
             finalPayData = {
                 ...finalPayData,
                 amountPaid: paid,
                 change: Math.max(0, paid - safeTotal),
                 terminal: selectedTerminal,
                 authCode: method === 'Tarjeta' ? authCode.trim() : undefined,
+                ...(cuenta && observations === textoCuenta(cuenta) ? { bankAccountId: cuenta.id } : {}),
             };
         }
 
@@ -570,13 +597,12 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                                     <label className="text-[var(--color-text)] font-medium block">Cuenta de destino</label>
                                     <select
                                         className="glass-input w-full p-4 text-lg appearance-none cursor-pointer hover:bg-white/10 transition-colors"
-                                        value={observations}
-                                        onChange={(e) => setObservations(e.target.value)}
-                                        defaultValue=""
+                                        value={transferAccountId ?? ''}
+                                        onChange={(e) => elegirCuenta(e.target.value)}
                                     >
                                         <option value="" disabled className="bg-gray-900 text-[var(--color-text-muted)]">Selecciona la cuenta bancaria</option>
                                         {bankAccounts.map(account => (
-                                            <option key={account.id} value={`${account.bank_name} - ${account.owner_name}`} className="bg-gray-900 text-[var(--color-text)]">
+                                            <option key={account.id} value={String(account.id)} className="bg-gray-900 text-[var(--color-text)]">
                                                 {account.bank_name} - {account.account_type} {account.account_number} ({account.owner_name})
                                             </option>
                                         ))}
@@ -677,12 +703,12 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                                             <div className="mt-3 pl-1">
                                                 <select
                                                     className="glass-input w-full p-2 text-sm bg-[#1a1a1a] border-dashed border-white/20"
-                                                    value={row.account}
-                                                    onChange={(e) => updatePaymentRow(row.id, 'account', e.target.value)}
+                                                    value={row.accountId ?? ''}
+                                                    onChange={(e) => elegirCuentaFila(row.id, e.target.value)}
                                                 >
                                                     <option value="" disabled className="bg-gray-900">Seleccionar cuenta...</option>
                                                     {bankAccounts.map(a => (
-                                                        <option key={a.id} value={`${a.bank_name} - ${a.owner_name}`} className="bg-gray-900">
+                                                        <option key={a.id} value={String(a.id)} className="bg-gray-900">
                                                             {a.bank_name} - {a.account_type} ({a.owner_name})
                                                         </option>
                                                     ))}
