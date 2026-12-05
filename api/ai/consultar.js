@@ -153,7 +153,7 @@ const LECTURAS = {
         correr: (ctx, p) => trabajoDelDia(ctx.turso, ctx.companyId, p, ctx),
     },
     porPagar: {
-        que: 'Lo que falta pagar (cuentas del local y facturas de proveedor, con su vencimiento) y el saldo de los fondos.',
+        que: 'Lo que falta pagar (cuentas del local y facturas de proveedor, con su vencimiento) y cuánta plata hay y dónde: el saldo de cada fondo (efectivo, cada cuenta de transferencias, caja chica) y lo que cada datáfono todavía no deposita (por cobrar).',
         params: {},
         correr: (ctx) => porPagar(ctx.turso, ctx.companyId, ctx),
     },

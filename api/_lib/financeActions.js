@@ -1,3 +1,8 @@
+import {
+    SinFondosV2, estadoDeFondos, saldosAl, cajasAbiertasAl, asegurarCuentas, leerBase, cuentaDe,
+    pendientesDelDatafono, msDe, plata,
+} from './fondosCuentas.js';
+
 const DEFAULT_CATEGORIES = [
     ['Arriendo', '#8b5cf6'],
     ['Electricidad', '#f59e0b'],
@@ -78,7 +83,46 @@ const tomorrowUtc = () => formatDate(new Date(Date.now() + 86400000));
 // push y migrate-all, o en desarrollo. Sin ellos, Administración sigue igual.
 const missingFunds = (error) => /no such table|no such column/i.test(String(error?.message || ''));
 
+// Fondos v2 (migración 0045): las cuentas automáticas (efectivo, bancos,
+// datáfonos) también son filas de finance_funds, así que «Sale de» en un pago ya
+// puede elegir «Efectivo» o la cuenta de Kevin. Su saldo depende de las ventas y
+// se calcula en la pestaña Fondos (estadoDeFondos), no aquí: en esta lista solo
+// trae saldo un fondo a mano que nunca se cuadró (aportes − retiros − pagos).
 export async function loadFunds(turso, companyId) {
+    try {
+        const res = await turso.execute({
+            sql: `SELECT f.id, f.active, f.kind, f.source_id,
+                         CASE f.kind
+                           WHEN 'cash' THEN 'Efectivo'
+                           WHEN 'bank' THEN COALESCE((SELECT b.owner_name || ' · ' || b.bank_name FROM bank_accounts b
+                                                      WHERE b.id = f.source_id AND b.company_id = f.company_id), f.name)
+                           WHEN 'terminal' THEN COALESCE((SELECT 'Datáfono ' || t.name FROM payment_terminals t
+                                                          WHERE t.id = f.source_id AND t.company_id = f.company_id), f.name)
+                           ELSE f.name END AS name,
+                         EXISTS (SELECT 1 FROM finance_fund_counts c
+                                 WHERE c.company_id = f.company_id AND c.fund_id = f.id) AS counted,
+                         COALESCE((SELECT SUM(CASE WHEN m.kind = 'deposit' THEN m.amount ELSE -m.amount END)
+                                   FROM finance_fund_movements m
+                                   WHERE m.company_id = f.company_id AND m.fund_id = f.id), 0)
+                       - COALESCE((SELECT SUM(e.amount) FROM business_expenses e
+                                   WHERE e.company_id = f.company_id AND e.fund_id = f.id AND e.status = 'paid'), 0) AS balance
+                  FROM finance_funds f
+                  WHERE f.company_id = ?
+                  ORDER BY f.active DESC, CASE f.kind WHEN 'cash' THEN 0 WHEN 'bank' THEN 1 WHEN 'manual' THEN 2 ELSE 3 END, f.name`,
+            args: [companyId],
+        });
+        return res.rows.map(row => {
+            const kind = row.kind || 'manual';
+            const conSaldo = kind === 'manual' && !Number(row.counted);
+            return {
+                id: row.id, name: row.name, active: Number(row.active) === 1, kind,
+                balance: conSaldo ? Number(row.balance) || 0 : null,
+            };
+        });
+    } catch (error) {
+        if (!missingFunds(error)) throw error;
+    }
+    // Sin la migración 0045: como antes.
     try {
         const res = await turso.execute({
             sql: `SELECT f.id, f.name, f.active,
@@ -93,7 +137,7 @@ export async function loadFunds(turso, companyId) {
             args: [companyId],
         });
         return res.rows.map(row => ({
-            id: row.id, name: row.name, active: Number(row.active) === 1, balance: Number(row.balance) || 0,
+            id: row.id, name: row.name, active: Number(row.active) === 1, kind: 'manual', balance: Number(row.balance) || 0,
         }));
     } catch (error) {
         if (missingFunds(error)) return null;
@@ -212,6 +256,26 @@ async function canManageFinance(turso, companyId, session) {
 async function requireManage(turso, companyId, session) {
     if (await canManageFinance(turso, companyId, session)) return null;
     return { success: false, error: 'No tienes permiso para gestionar gastos' };
+}
+
+// Ver los fondos (saldos de caja, bancos y datáfonos): quien administra o quien
+// tiene «finance.view».
+async function requireView(turso, companyId, session) {
+    if (await canManageFinance(turso, companyId, session)) return null;
+    const membership = await turso.execute({
+        sql: 'SELECT role FROM user_companies WHERE user_id = ? AND company_id = ? LIMIT 1',
+        args: [session?.uid, companyId],
+    });
+    const role = membership.rows[0]?.role;
+    if (role) {
+        const permission = await turso.execute({
+            sql: `SELECT granted FROM role_permissions
+                  WHERE company_id = ? AND role = ? AND permission = 'finance.view' LIMIT 1`,
+            args: [companyId, role],
+        });
+        if (Number(permission.rows[0]?.granted) === 1) return null;
+    }
+    return { success: false, error: 'No tienes permiso para ver los fondos' };
 }
 
 export async function summarizeFinancials(turso, companyId, startDate, endDate) {
@@ -680,6 +744,12 @@ async function fundSave(turso, companyId, session, { data }) {
     return { success: true };
 }
 
+// Plata que entra o sale a mano. Con la migración 0045 lleva además de qué se
+// trata (Kevin, 4-dic-2026: «ingreso capital o un préstamo… plata que no
+// proviene del negocio, pero como ya entró, pertenece a los fondos de la
+// empresa»). No es venta: no cambia la utilidad.
+const SUBTIPOS = { deposit: ['capital', 'loan', 'other'], withdrawal: ['owner', 'loan_payment', 'other'] };
+
 async function fundMovementAdd(turso, companyId, session, { data }) {
     const denied = await requireManage(turso, companyId, session);
     if (denied) return denied;
@@ -689,26 +759,286 @@ async function fundMovementAdd(turso, companyId, session, { data }) {
     if (amount <= 0) return { success: false, error: 'El monto debe ser mayor que cero' };
     const date = validDate(data?.movement_date) || formatDate(new Date());
     if (date > tomorrowUtc()) return { success: false, error: 'La fecha no puede ser futura' };
-    const fund = await turso.execute({
-        sql: 'SELECT id FROM finance_funds WHERE id = ? AND company_id = ? AND active = 1',
-        args: [data?.fund_id, companyId],
-    });
+    let fund;
+    let v2 = true;
+    try {
+        fund = await turso.execute({
+            sql: 'SELECT id, kind FROM finance_funds WHERE id = ? AND company_id = ? AND active = 1',
+            args: [data?.fund_id, companyId],
+        });
+    } catch (error) {
+        if (!missingFunds(error)) throw error;
+        v2 = false;
+        fund = await turso.execute({
+            sql: 'SELECT id FROM finance_funds WHERE id = ? AND company_id = ? AND active = 1',
+            args: [data?.fund_id, companyId],
+        });
+    }
     if (!fund.rows[0]) return { success: false, error: 'Fondo no encontrado' };
-    await turso.execute({
+    if (fund.rows[0].kind === 'terminal') {
+        return { success: false, error: 'A un datáfono no se le agrega ni se le saca plata a mano: usa «Llegó plata del datáfono».' };
+    }
+    const subtype = SUBTIPOS[kind].includes(data?.subtype) ? data.subtype : null;
+    const description = String(data?.description || '').trim().slice(0, 200) || null;
+    await turso.execute(v2 ? {
+        sql: `INSERT INTO finance_fund_movements
+              (company_id, fund_id, kind, subtype, amount, movement_date, description, created_by, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [companyId, fund.rows[0].id, kind, subtype, amount, date, description, session?.uid || null, nowIso()],
+    } : {
         sql: `INSERT INTO finance_fund_movements
               (company_id, fund_id, kind, amount, movement_date, description, created_by, created_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [companyId, fund.rows[0].id, kind, amount, date,
-            String(data?.description || '').trim().slice(0, 200) || null, session?.uid || null, nowIso()],
+        args: [companyId, fund.rows[0].id, kind, amount, date, description, session?.uid || null, nowIso()],
     });
     return { success: true };
 }
 
+// Un traspaso o un depósito de datáfono son varias filas (y quizás el gasto de
+// la comisión): se borran juntas.
 async function fundMovementDelete(turso, companyId, session, { id }) {
     const denied = await requireManage(turso, companyId, session);
     if (denied) return denied;
-    await turso.execute({ sql: 'DELETE FROM finance_fund_movements WHERE id = ? AND company_id = ?', args: [id, companyId] });
+    let group = null;
+    try {
+        const res = await turso.execute({
+            sql: 'SELECT group_id FROM finance_fund_movements WHERE id = ? AND company_id = ?',
+            args: [id, companyId],
+        });
+        group = res.rows[0]?.group_id || null;
+    } catch (error) {
+        if (!missingFunds(error)) throw error;
+    }
+    if (!group) {
+        await turso.execute({ sql: 'DELETE FROM finance_fund_movements WHERE id = ? AND company_id = ?', args: [id, companyId] });
+        return { success: true };
+    }
+    await turso.batch([
+        { sql: 'DELETE FROM finance_fund_movements WHERE company_id = ? AND group_id = ?', args: [companyId, group] },
+        { sql: 'DELETE FROM business_expenses WHERE company_id = ? AND notes = ?', args: [companyId, `fondos:${group}`] },
+    ], 'write');
     return { success: true };
+}
+
+// ── Fondos v2: cuentas automáticas, cuadraturas, traspasos, datáfonos ──
+// (migración 0045; el cálculo está en fondosCuentas.js)
+
+const sinV2 = { success: false, error: 'Fondos todavía se está actualizando. Intenta en unos minutos.', sinV2: true };
+const nuevoGrupo = (letra) => `${letra}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const conV2 = (fn) => async (...args) => {
+    try {
+        return await fn(...args);
+    } catch (error) {
+        if (error instanceof SinFondosV2 || missingFunds(error)) return sinV2;
+        throw error;
+    }
+};
+
+// El mes de Fondos (pestaña Fondos de Administración).
+async function fundsStatement(turso, companyId, session, { month }) {
+    const denied = await requireView(turso, companyId, session);
+    if (denied) return denied;
+    try {
+        return await estadoDeFondos(turso, companyId, { mes: month, uid: session?.uid || null });
+    } catch (error) {
+        // Sin la migración 0045 la pestaña sigue como antes (fondos a mano).
+        if (error instanceof SinFondosV2 || missingFunds(error)) return { success: true, v2: false };
+        throw error;
+    }
+}
+
+// «Cuadrar fondos»: lo que dice el sistema en ese momento, por cuenta.
+async function fundsAt(turso, companyId, session, { at }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    const instante = msDe(at);
+    if (!Number.isFinite(instante)) return { success: false, error: 'Fecha no válida' };
+    const [{ lineas }, cajas] = await Promise.all([
+        saldosAl(turso, companyId, instante),
+        cajasAbiertasAl(turso, companyId, instante),
+    ]);
+    return { success: true, lineas, cajasAbiertas: cajas };
+}
+
+// Guarda una cuadratura: cuánto se contó en cada cuenta. Una línea vacía no se
+// cuadra. La primera vez crea las cuentas automáticas (efectivo, bancos,
+// datáfonos), desde ese momento.
+async function fundCount(turso, companyId, session, { at, lines }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    const instante = msDe(at);
+    if (!Number.isFinite(instante)) return { success: false, error: 'Fecha no válida' };
+    if (instante > Date.now() + 10 * 60000) return { success: false, error: 'La cuadratura no puede ser en el futuro' };
+    const contadas = (Array.isArray(lines) ? lines : [])
+        .filter(l => l && l.counted !== '' && l.counted !== null && l.counted !== undefined && Number.isFinite(Number(l.counted)));
+    if (!contadas.length) return { success: false, error: 'Anota cuánto hay en al menos una cuenta' };
+
+    const antes = await leerBase(turso, companyId);
+    const { lineas } = await saldosAl(turso, companyId, instante, antes);
+    const sistema = new Map(lineas.filter(l => l.fund_id).map(l => [Number(l.fund_id), l.sistema]));
+    let base = antes;
+    if (await asegurarCuentas(turso, companyId, base, { momento: instante, uid: session?.uid || null })) {
+        base = await leerBase(turso, companyId);
+    }
+    const lote = nuevoGrupo('c');
+    const cuando = new Date(instante).toISOString();
+    const timestamp = nowIso();
+    const filas = [];
+    for (const l of contadas) {
+        const cuenta = l.fund_id
+            ? base.cuentaPorId.get(Number(l.fund_id))
+            : cuentaDe(base, l.kind, Number(l.source_id));
+        if (!cuenta || !cuenta.activa) continue;
+        filas.push({
+            sql: `INSERT INTO finance_fund_counts
+                  (company_id, fund_id, batch_id, counted_at, counted_amount, expected_amount, created_by, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            args: [companyId, cuenta.id, lote, cuando, plata(l.counted),
+                sistema.has(cuenta.id) && sistema.get(cuenta.id) !== null ? sistema.get(cuenta.id) : null,
+                session?.uid || null, timestamp],
+        });
+    }
+    if (!filas.length) return { success: false, error: 'Ninguna de esas cuentas está disponible' };
+    await turso.batch(filas, 'write');
+    return { success: true, lote, cuentas: filas.length };
+}
+
+async function fundCountDelete(turso, companyId, session, { batch }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    if (!batch) return { success: false, error: 'Falta indicar la cuadratura' };
+    await turso.execute({ sql: 'DELETE FROM finance_fund_counts WHERE company_id = ? AND batch_id = ?', args: [companyId, String(batch)] });
+    return { success: true };
+}
+
+// Las cuentas a las que se puede mover plata a mano: todas menos los datáfonos
+// (su plata llega sola con las ventas y sale con el depósito).
+function cuentaParaMover(base, id) {
+    const cuenta = base.cuentaPorId.get(Number(id));
+    return cuenta && cuenta.activa && cuenta.kind !== 'terminal' ? cuenta : null;
+}
+
+// Mover plata de una cuenta a otra (depositar el efectivo en el banco, sacar del
+// banco para la caja fuerte): el total no cambia.
+async function fundTransfer(turso, companyId, session, { data }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    const amount = asNumber(data?.amount);
+    if (amount <= 0) return { success: false, error: 'El monto debe ser mayor que cero' };
+    const date = validDate(data?.movement_date) || formatDate(new Date());
+    if (date > tomorrowUtc()) return { success: false, error: 'La fecha no puede ser futura' };
+    const base = await leerBase(turso, companyId);
+    const desde = cuentaParaMover(base, data?.from);
+    const hacia = cuentaParaMover(base, data?.to);
+    if (!desde || !hacia) return { success: false, error: 'Elige de qué cuenta sale y a cuál entra' };
+    if (desde.id === hacia.id) return { success: false, error: 'La cuenta de origen y la de destino son la misma' };
+    const nota = String(data?.description || '').trim().slice(0, 120);
+    const grupo = nuevoGrupo('t');
+    const timestamp = nowIso();
+    const fila = (fondo, kind, texto) => ({
+        sql: `INSERT INTO finance_fund_movements
+              (company_id, fund_id, kind, subtype, amount, movement_date, description, group_id, created_by, created_at)
+              VALUES (?, ?, ?, 'transfer', ?, ?, ?, ?, ?, ?)`,
+        args: [companyId, fondo, kind, amount, date, [texto, nota].filter(Boolean).join(' · ').slice(0, 200), grupo, session?.uid || null, timestamp],
+    });
+    await turso.batch([
+        fila(desde.id, 'withdrawal', `Traspaso a ${hacia.nombre}`),
+        fila(hacia.id, 'deposit', `Traspaso desde ${desde.nombre}`),
+    ], 'write');
+    return { success: true };
+}
+
+// Lo que un datáfono todavía no deposita, por día de venta.
+async function fundTerminalPending(turso, companyId, session, { fundId }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    const r = await pendientesDelDatafono(turso, companyId, fundId);
+    if (r.error) return { success: false, error: r.error };
+    return { success: true, cuenta: r.cuenta, comision: r.comision, pendientes: r.pendientes };
+}
+
+const diaCorto = (dia) => {
+    const [, m, d] = String(dia).split('-').map(Number);
+    const meses = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+    return m && d ? `${d} ${meses[m - 1]}` : String(dia);
+};
+
+// «Llegó plata del datáfono» (Kevin, 4-dic-2026: «a mediodía me llega el saldo
+// en débito del día anterior… lo agrego a la cuenta que llegó, ingresando el
+// monto exacto que me llegó»). Las ventas que cubre salen de lo por cobrar del
+// datáfono, lo que llegó entra a la cuenta elegida y la diferencia queda como
+// gasto «Comisiones» (si el datáfono tiene su comisión configurada, la pantalla
+// muestra cuánto se esperaba). El gasto no sale de ningún fondo: la plata nunca
+// llegó.
+async function fundTerminalDeposit(turso, companyId, session, { data }) {
+    const denied = await requireManage(turso, companyId, session);
+    if (denied) return denied;
+    const recibido = asNumber(data?.received);
+    if (recibido <= 0) return { success: false, error: 'Anota cuánto llegó' };
+    const date = validDate(data?.movement_date) || formatDate(new Date());
+    if (date > tomorrowUtc()) return { success: false, error: 'La fecha no puede ser futura' };
+    const pend = await pendientesDelDatafono(turso, companyId, data?.terminal);
+    if (pend.error) return { success: false, error: pend.error };
+    const destino = cuentaParaMover(pend.base, data?.to);
+    if (!destino) return { success: false, error: 'Elige a qué cuenta llegó la plata' };
+
+    const porClave = new Map(pend.pendientes.map(p => [p.clave, p]));
+    const dias = {};
+    let inicial = 0;
+    for (const item of Array.isArray(data?.items) ? data.items : []) {
+        const p = porClave.get(String(item?.clave));
+        const monto = plata(item?.monto);
+        if (!p || monto <= 0) continue;
+        if (monto > p.monto + 1) return { success: false, error: 'Una de esas ventas ya tiene menos por cobrar. Actualiza la página.' };
+        if (p.clave === 'inicial') inicial += Math.min(monto, p.monto);
+        else dias[p.clave] = Math.min(monto, p.monto);
+    }
+    const bruto = plata(inicial + Object.values(dias).reduce((s, x) => s + x, 0));
+    if (bruto <= 0) return { success: false, error: 'Elige qué ventas cubre el depósito' };
+    const comision = plata(bruto - recibido);
+    const grupo = nuevoGrupo('d');
+    const timestamp = nowIso();
+    const nombreMaquina = pend.cuenta.nombre;
+    const queCubre = [
+        ...(inicial > 0 ? ['saldo al cuadrar'] : []),
+        ...Object.keys(dias).sort().map(diaCorto),
+    ].join(', ');
+    const detalle = JSON.stringify({ dias, inicial, conteo: pend.conteo, bruto, recibido });
+    const filas = [
+        {
+            sql: `INSERT INTO finance_fund_movements
+                  (company_id, fund_id, kind, subtype, amount, movement_date, description, group_id, detail, created_by, created_at)
+                  VALUES (?, ?, 'withdrawal', 'settle', ?, ?, ?, ?, ?, ?, ?)`,
+            args: [companyId, pend.cuenta.id, bruto, date, `Depósito a ${destino.nombre} · ventas ${queCubre}`.slice(0, 200),
+                grupo, detalle, session?.uid || null, timestamp],
+        },
+        {
+            sql: `INSERT INTO finance_fund_movements
+                  (company_id, fund_id, kind, subtype, amount, movement_date, description, group_id, created_by, created_at)
+                  VALUES (?, ?, 'deposit', 'settle', ?, ?, ?, ?, ?, ?)`,
+            args: [companyId, destino.id, recibido, date, `Depósito del ${nombreMaquina} · ventas ${queCubre}`.slice(0, 200),
+                grupo, session?.uid || null, timestamp],
+        },
+    ];
+    if (comision >= 1) {
+        filas.push({
+            // UNIQUE(company_id, name): si ya existe (aunque esté archivada), se usa esa.
+            sql: `INSERT OR IGNORE INTO expense_categories (company_id, name, color, active, created_at)
+                  VALUES (?, 'Comisiones', '#0ea5e9', 1, ?)`,
+            args: [companyId, timestamp],
+        }, {
+            sql: `INSERT INTO business_expenses
+                  (company_id, category_id, description, supplier, amount, expense_date, paid_at, status,
+                   payment_method, notes, created_by, created_at, updated_at)
+                  VALUES (?, (SELECT id FROM expense_categories WHERE company_id = ? AND name = 'Comisiones' LIMIT 1),
+                          ?, ?, ?, ?, ?, 'paid', 'Descontado por el datáfono', ?, ?, ?, ?)`,
+            args: [companyId, companyId, `Comisión ${nombreMaquina} · ventas ${queCubre}`.slice(0, 200),
+                nombreMaquina.replace(/^Datáfono /, ''), comision, date, date, `fondos:${grupo}`,
+                session?.uid || null, timestamp, timestamp],
+        });
+    }
+    await turso.batch(filas, 'write');
+    return { success: true, bruto, recibido, comision: Math.max(0, comision) };
 }
 
 // Historial de un fondo: aportes y retiros, y los gastos pagados con él.
@@ -821,4 +1151,11 @@ export const financeActions = {
     fundMovementAdd,
     fundMovementDelete,
     fundMovements,
+    fundsStatement: conV2(fundsStatement),
+    fundsAt: conV2(fundsAt),
+    fundCount: conV2(fundCount),
+    fundCountDelete: conV2(fundCountDelete),
+    fundTransfer: conV2(fundTransfer),
+    fundTerminalPending: conV2(fundTerminalPending),
+    fundTerminalDeposit: conV2(fundTerminalDeposit),
 };

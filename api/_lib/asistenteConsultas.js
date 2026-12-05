@@ -28,6 +28,7 @@ import { getTimezoneOffset } from 'date-fns-tz';
 import { SIN_TILDES, sinTildes } from './busquedaProductos.js';
 import { limpiarParaIA } from './aiRedaccion.js';
 import { obligacionesPendientes, loadFunds } from './financeActions.js';
+import { saldosDeHoy, SinFondosV2 } from './fondosCuentas.js';
 
 const TZ_DEFECTO = 'America/Santiago';
 const MAX_FILAS = 60;
@@ -950,15 +951,40 @@ export async function porPagar(turso, companyId, { hoy }) {
                   ORDER BY expiry_date LIMIT 100`,
             args: [companyId],
         }),
-        loadFunds(turso, companyId),
+        fondosParaVeci(turso, companyId),
     ]);
     const cuentas = obligaciones.map((o) => ({ cuenta: o.description, monto: o.amount, estimado: o.kind === 'recurring', vence: o.dueDate, vencida: o.dueDate < hoy }));
     const total = (l, k) => Math.round(l.reduce((s, y) => s + (Number(y[k]) || 0), 0) * 100) / 100;
     return {
         cuentas: recortar(cuentas, 8000), total_cuentas: total(cuentas, 'monto'),
         facturas: recortar(facturas.rows.map((f) => ({ ...f, vencida: Boolean(f.vence && f.vence < hoy) })), 8000), total_facturas: total(facturas.rows, 'saldo'),
-        fondos: (fondos || []).map((f) => ({ fondo: f.name, saldo: f.balance, activo: f.active })),
+        ...fondos,
     };
+}
+
+// Fondos v2 (migración 0045): si la empresa ya cuadró sus fondos, el saldo de hoy
+// de cada cuenta (efectivo, bancos, datáfonos por cobrar). Si no, los fondos a
+// mano como antes.
+async function fondosParaVeci(turso, companyId) {
+    try {
+        const r = await saldosDeHoy(turso, companyId);
+        if (r.iniciado) {
+            return {
+                fondos: r.cuentas.map((c) => ({
+                    fondo: c.cuenta, saldo: c.saldo,
+                    ...(c.porCobrar ? { por_cobrar: true } : {}),
+                    ...(c.sinCuadrar ? { sin_cuadrar: true } : {}),
+                })),
+                fondos_disponible: r.disponible,
+                fondos_por_cobrar_datafonos: r.porCobrar,
+                fondos_total: r.total,
+            };
+        }
+    } catch (e) {
+        if (!(e instanceof SinFondosV2) && !/no such table|no such column/i.test(String(e?.message || ''))) throw e;
+    }
+    const fondos = await loadFunds(turso, companyId);
+    return { fondos: (fondos || []).map((f) => ({ fondo: f.name, saldo: f.balance, activo: f.active })) };
 }
 
 // ── Datáfonos ────────────────────────────────────────────────────────────

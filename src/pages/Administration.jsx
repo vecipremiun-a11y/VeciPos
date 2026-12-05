@@ -13,6 +13,7 @@ import { formatCurrency } from '../utils/formatCurrency';
 import { usePermissions } from '../hooks/usePermissions';
 import { guardarExcel } from '../lib/descargas';
 import InputMonto from '../components/InputMonto';
+import FondosPanel from '../components/finance/FondosPanel';
 
 // Fecha de hoy en la hora del local (con toISOString, en Chile pasadas las
 // 21:00 ya era mañana y a fin de mes, el mes siguiente).
@@ -158,9 +159,11 @@ export default function Administration() {
     const [movimientos, setMovimientos] = useState(null);
     const [categoryName, setCategoryName] = useState('');
 
-    const load = useCallback(async () => {
+    // silencioso: refresca sin la rueda (Fondos, después de guardar): si no, la
+    // pestaña se desmonta y se pierde lo que se estaba mirando.
+    const load = useCallback(async ({ silencioso = false } = {}) => {
         if (!activeCompanyId) return;
-        setLoading(true);
+        if (!silencioso) setLoading(true);
         setError('');
         const range = monthRange(month);
         const result = await dataApiCall('finance.financeBootstrap', {
@@ -283,7 +286,8 @@ export default function Administration() {
 
     // Fondos (caja chica, capital…) en uso. null = la base todavía no los tiene.
     const fondosOn = data.funds !== null;
-    const fondosActivos = useMemo(() => (data.funds || []).filter(f => f.active), [data.funds]);
+    // Un datáfono no paga nada: su plata llega con el depósito (Fondos v2).
+    const fondosActivos = useMemo(() => (data.funds || []).filter(f => f.active && f.kind !== 'terminal'), [data.funds]);
     const nombreFondo = (id) => (data.funds || []).find(f => String(f.id) === String(id))?.name;
 
     // «Pagar»: acceso rápido para pagar una cuenta del local (Kevin,
@@ -710,6 +714,16 @@ export default function Administration() {
                     {/* Fondos: caja chica, capital… plata apartada para pagar los gastos
                         del local, aparte de la caja de ventas (Kevin, 14-nov-2026). */}
                     {tab === 'funds' && fondosOn && (
+                        <FondosPanel
+                            companyId={activeCompanyId}
+                            currency={currentCurrency}
+                            canManage={canManage}
+                            month={month}
+                            refresco={data.funds}
+                            onCambio={() => load({ silencioso: true })}
+                            onNuevoFondo={() => setFundForm({ name: '', initial_amount: 0, movement_date: today() })}
+                            onEditarFondo={(f) => setFundForm(f)}
+                            respaldo={(
                         <div className="space-y-4">
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                 <p className="text-sm text-[var(--color-text-muted)]">
@@ -796,6 +810,8 @@ export default function Administration() {
                                 </div>
                             )}
                         </div>
+                            )}
+                        />
                     )}
 
                     {tab === 'categories' && (
@@ -844,9 +860,9 @@ export default function Administration() {
                         {fondosOn && (fondosActivos.length > 0 || expenseForm.fund_id) && (
                             <Field label="Sale de">
                                 <select data-prueba="fondo-gasto" value={expenseForm.fund_id || ''} onChange={event => setExpenseForm({ ...expenseForm, fund_id: event.target.value })} className={inputClass}>
-                                    <option value="">Ningún fondo</option>
-                                    {(data.funds || []).filter(f => f.active || String(f.id) === String(expenseForm.fund_id)).map(f => (
-                                        <option key={f.id} value={f.id}>{f.name} · {money(f.balance, currentCurrency)}</option>
+                                    <option value="">Fuera de los fondos</option>
+                                    {(data.funds || []).filter(f => (f.active && f.kind !== 'terminal') || String(f.id) === String(expenseForm.fund_id)).map(f => (
+                                        <option key={f.id} value={f.id}>{f.name}{f.balance !== null && f.balance !== undefined ? ` · ${money(f.balance, currentCurrency)}` : ''}</option>
                                     ))}
                                 </select>
                             </Field>
@@ -912,12 +928,12 @@ export default function Administration() {
                         {/* De qué fondo sale la plata (caja chica, capital…). No es la caja de ventas. */}
                         {fondosOn && fondosActivos.length > 0 && (() => {
                             const elegido = fondosActivos.find(f => String(f.id) === String(pago.fondo));
-                            const queda = elegido ? elegido.balance - (Number(pago.monto) || 0) : null;
+                            const queda = elegido && elegido.balance !== null && elegido.balance !== undefined ? elegido.balance - (Number(pago.monto) || 0) : null;
                             return (
                                 <div className="space-y-1.5">
                                     <span className="text-xs text-[var(--color-text-muted)]">Sale de</span>
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        {[...fondosActivos.map(f => ({ id: f.id, nombre: f.name, saldo: f.balance })), { id: null, nombre: 'Ningún fondo' }].map(op => {
+                                        {[...fondosActivos.map(f => ({ id: f.id, nombre: f.name, saldo: f.balance ?? undefined })), { id: null, nombre: 'Fuera de los fondos' }].map(op => {
                                             const activo = String(op.id ?? '') === String(pago.fondo ?? '');
                                             return (
                                                 <button
@@ -940,7 +956,7 @@ export default function Administration() {
                                             );
                                         })}
                                     </div>
-                                    {elegido && queda < 0 && (
+                                    {elegido && queda !== null && queda < 0 && (
                                         <p data-prueba="aviso-saldo" className="text-xs text-amber-400">
                                             {elegido.name} queda en {money(queda, currentCurrency)}.
                                         </p>
