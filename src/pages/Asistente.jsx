@@ -38,7 +38,72 @@ const MAX_HISTORIAL = 16;
 // voz cuesta por minuto.
 const VOZ_SIN_HABLAR_MS = 90_000;
 
-const ESTADO_VOZ = { escuchando: 'Te escucho…', hablando: 'VECI está hablando', pensando: 'Revisando tus datos…' };
+const ESTADO_VOZ = { escuchando: 'Te escucho…', hablando: 'VECI está hablando', pensando: 'Revisando tus datos…', nombre: 'Te escucho, dime' };
+// Solo si me dicen «VECI»: escuchando, pero esperando su nombre.
+const ESPERA_NOMBRE = 'Di «VECI» y tu pregunta';
+const IGNORADO_MS = 6000;   // cuánto se ve lo último que no era para ella
+
+// Un «tin» corto: VECI oyó su nombre y escucha. Lo hace el navegador (gratis); sirve
+// cuando no se está mirando la pantalla.
+let sonido = null;
+/**
+ * Dos notas que suben: la llamada quedó lista y VECI escucha (Kevin, 4-dic-2026: «no sé si
+ * me escucha, porque no me responde cuando estamos conectados»).
+ */
+function tinListo() {
+    try {
+        const Contexto = window.AudioContext || window.webkitAudioContext;
+        if (!Contexto) return;
+        sonido = sonido || new Contexto();
+        sonido.resume?.();
+        const t0 = sonido.currentTime;
+        [[660, 0], [990, 0.14]].forEach(([hz, desde]) => {
+            const o = sonido.createOscillator();
+            const g = sonido.createGain();
+            o.frequency.value = hz;
+            g.gain.setValueAtTime(0.0001, t0 + desde);
+            g.gain.exponentialRampToValueAtTime(0.12, t0 + desde + 0.02);
+            g.gain.exponentialRampToValueAtTime(0.0001, t0 + desde + 0.16);
+            o.connect(g).connect(sonido.destination);
+            o.start(t0 + desde);
+            o.stop(t0 + desde + 0.18);
+        });
+    } catch { /* sin audio: queda el aviso en pantalla */ }
+}
+
+/**
+ * La pantalla que la persona tiene abierta detrás del panel (MainLayout la marca con
+ * data-pantalla): ruta, camino en el menú y el texto que se ve. Lo escrito en los campos
+ * no viaja (innerText no lo trae). Kevin, 4-dic-2026: que VECI ayude con lo de la pantalla.
+ */
+function pantallaAbierta() {
+    const el = typeof document !== 'undefined' ? document.querySelector('[data-pantalla-ruta]') : null;
+    if (!el) return null;
+    return {
+        ruta: el.dataset.pantallaRuta || '',
+        titulo: el.dataset.pantalla || '',
+        texto: String(el.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 6000),
+    };
+}
+
+function tin() {
+    try {
+        const Contexto = window.AudioContext || window.webkitAudioContext;
+        if (!Contexto) return;
+        sonido = sonido || new Contexto();
+        sonido.resume?.();
+        const t0 = sonido.currentTime;
+        const o = sonido.createOscillator();
+        const g = sonido.createGain();
+        o.frequency.value = 880;
+        g.gain.setValueAtTime(0.0001, t0);
+        g.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.18);
+        o.connect(g).connect(sonido.destination);
+        o.start(t0);
+        o.stop(t0 + 0.2);
+    } catch { /* sin audio: queda el aviso en pantalla */ }
+}
 const reloj = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
 // La IA marca lo importante entre **asteriscos**. Solo eso: nada de HTML suyo.
@@ -66,7 +131,21 @@ const paraGuardar = (m) => {
 const leerUltima = (clave) => { try { return JSON.parse(localStorage.getItem(`asistente_chat:${clave}`)); } catch { return null; } };
 const guardarUltima = (clave, v) => { try { localStorage.setItem(`asistente_chat:${clave}`, JSON.stringify(v)); } catch { /* sin almacenamiento */ } };
 
-const Asistente = () => {
+/**
+ * La pantalla de VECI. También se abre como panel desde el botón de la barra de arriba
+ * (MainLayout.jsx), en cualquier pantalla (Kevin, 4-dic-2026: «presione el botón y
+ * pueda hacer sus preguntas, y que toda la conversación se vaya guardando en VECI»).
+ * Es la misma conversación: lo hablado en el panel queda en la pestaña VECI.
+ *
+ *   enPanel        sin manos libres (eso es de la pestaña) y del alto del panel
+ *   hablarAlAbrir  abre la llamada apenas carga la conversación
+ *   llamadaInicial { porNombre, primera }: la abrieron diciendo «VECI» (manos libres de la barra)
+ *   cabeceraExtra  botones del panel (minimizar / cerrar), al final de la cabecera
+ *
+ * Los avisos con la barra de arriba van por eventos de window: 'veci:hablar' y
+ * 'veci:colgar' llegan; 'veci:estado' {activa, estado} sale cuando cambia la llamada.
+ */
+const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = null, cabeceraExtra = null }) => {
     const { activeCompanyId, currentCurrency, userId, zona } = useStore(useShallow(s => ({
         activeCompanyId: s.activeCompanyId,
         currentCurrency: s.currentCurrency,
@@ -104,6 +183,10 @@ const Asistente = () => {
     // Manos libres: llamarla diciendo «VECI» y colgar despidiéndose. Queda prendido
     // en este equipo hasta que se apague.
     const [manosLibres, setManosLibres] = useState(() => { try { return localStorage.getItem('veci_manos_libres') === '1'; } catch { return false; } });
+    // Con gente alrededor: contesta solo si le dicen «VECI» (Kevin, 4-dic-2026). Prendido
+    // salvo que se apague en este equipo.
+    const [soloNombre, setSoloNombre] = useState(() => { try { return localStorage.getItem('veci_solo_nombre') !== '0'; } catch { return true; } });
+    const [ignorado, setIgnorado] = useState(null);   // { texto, en }: lo último que oyó y no era para ella
     const [esperandoNombre, setEsperandoNombre] = useState(false);
     const [oido, setOido] = useState('');   // lo último que oyó esperando el nombre
     const relojOido = useRef(null);
@@ -253,6 +336,13 @@ const Asistente = () => {
             case 'hablando':
                 setVoz(v => (v ? { ...v, estado: tipo, ultimo: Date.now() } : v));
                 break;
+            case 'nombre':
+                tin();
+                setVoz(v => (v ? { ...v, estado: 'nombre', ultimo: Date.now() } : v));
+                break;
+            case 'ignorado':
+                setIgnorado({ texto: d?.texto || '', en: Date.now() });
+                break;
             case 'pensando':
                 setPensando(Boolean(d));
                 if (d) setVoz(v => (v ? { ...v, estado: 'pensando', ultimo: Date.now() } : v));
@@ -295,6 +385,8 @@ const Asistente = () => {
                     currency: currentCurrency,
                     ...(paraVoz ? { paraVoz: true } : {}),
                     // Solo lo nuevo viaja en cada pregunta: el servidor lo suma a esta lista.
+                    // Desde el panel: la pantalla en que está trabajando, para preguntar por ella.
+                    ...(enPanel ? { pantalla: pantallaAbierta() } : {}),
                     pedidoEnArmado: enArmado ? { proveedorId: enArmado.datos?.supplier_id, llega: enArmado.datos?.expected_delivery_date, items: enArmado.datos?.items } : null,
                     // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
                     // no perderse a mitad de un pedido. Si había una propuesta sin
@@ -359,6 +451,7 @@ const Asistente = () => {
             propuestaActual: () => (propuestaRef.current?.bloqueada ? null : propuestaRef.current),
             alConfirmar: () => aplicarRef.current({ desdeVoz: true }),
             alCancelar: () => cancelarRef.current({ desdeVoz: true }),
+            soloNombre,
             alCortarse: () => {
                 if (gen !== generacionRef.current) return;
                 conexionRef.current = null;
@@ -385,6 +478,16 @@ const Asistente = () => {
         }
         const t = Date.now();
         setVoz({ estado: 'escuchando', desde: t, limite: c.segundos || 600, silencio: false, ultimo: t });
+        tinListo();
+        setIgnorado(null);
+    };
+
+    const alternarSoloNombre = () => {
+        const si = !soloNombre;
+        setSoloNombre(si);
+        setIgnorado(null);
+        try { localStorage.setItem('veci_solo_nombre', si ? '1' : '0'); } catch { /* sin almacenamiento */ }
+        conexionRef.current?.ponerSoloNombre(si);
     };
 
     const silenciar = () => {
@@ -414,6 +517,33 @@ const Asistente = () => {
     const colgarRef = useRef(null);
     colgarRef.current = () => colgarVoz();
 
+    // ── El botón de VECI de la barra de arriba (MainLayout.jsx) ──────────
+    // Pide hablar: si no hay llamada, se abre. Y avisa cuando la llamada cambia, para
+    // que el botón y el aviso de «VECI en llamada» se vean en cualquier pantalla.
+    useEffect(() => {
+        const alPedir = (e) => { if (!vozRef.current) hablarRef.current(e?.detail || {}); };
+        const alColgar = () => colgarRef.current();
+        window.addEventListener('veci:hablar', alPedir);
+        window.addEventListener('veci:colgar', alColgar);
+        return () => {
+            window.removeEventListener('veci:hablar', alPedir);
+            window.removeEventListener('veci:colgar', alColgar);
+        };
+    }, []);
+    const estadoLlamada = voz ? (voz.silencio ? 'silencio' : voz.estado) : null;
+    useEffect(() => {
+        window.dispatchEvent(new CustomEvent('veci:estado', { detail: { activa: Boolean(estadoLlamada), estado: estadoLlamada } }));
+    }, [estadoLlamada]);
+    useEffect(() => () => window.dispatchEvent(new CustomEvent('veci:estado', { detail: { activa: false, estado: null } })), []);
+    // Abierta desde la barra de arriba: llama apenas está la conversación (antes, lo
+    // hablado se mezclaría con la que se está cargando).
+    const llamoAlAbrir = useRef(false);
+    useEffect(() => {
+        if (!hablarAlAbrir || llamoAlAbrir.current || cargandoChat || !chatId) return;
+        llamoAlAbrir.current = true;
+        hablarRef.current(llamadaInicial || {});
+    }, [hablarAlAbrir, llamadaInicial, cargandoChat, chatId]);
+
     // ── Manos libres ─────────────────────────────────────────────────────
     // Escucha el nombre solo con esta pantalla a la vista y sin llamada en curso.
     // Eso lo hace el navegador, gratis; la llamada (que cuesta) se abre al oírlo.
@@ -423,7 +553,7 @@ const Asistente = () => {
         return () => document.removeEventListener('visibilitychange', alCambiar);
     }, []);
     useEffect(() => {
-        if (!manosLibres || voz || !online || cargandoChat || dictando || !visible || !hayManosLibres()) {
+        if (enPanel || !manosLibres || voz || !online || cargandoChat || dictando || !visible || !hayManosLibres()) {
             setEsperandoNombre(false);
             return undefined;
         }
@@ -438,17 +568,23 @@ const Asistente = () => {
             },
             alError: (texto) => {
                 setManosLibres(false);
+                try { localStorage.setItem('veci_manos_libres', '0'); } catch { /* sin almacenamiento */ }
+                window.dispatchEvent(new CustomEvent('veci:manos-libres', { detail: { si: false } }));
                 setMensajes(m => [...m, sello({ rol: 'error', texto })]);
             },
         });
         return parar;
-    }, [manosLibres, voz, online, cargandoChat, dictando, visible]);
+    }, [enPanel, manosLibres, voz, online, cargandoChat, dictando, visible]);
 
     const alternarManosLibres = () => {
         const si = !manosLibres;
         setManosLibres(si);
         try { localStorage.setItem('veci_manos_libres', si ? '1' : '0'); } catch { /* sin almacenamiento */ }
+        window.dispatchEvent(new CustomEvent('veci:manos-libres', { detail: { si } }));
     };
+    useEffect(() => {
+        window.dispatchEvent(new CustomEvent('veci:dictando', { detail: { activo: dictando } }));
+    }, [dictando]);
 
     // Al irse de la app con la voz prendida, se corta: el micrófono no queda escuchando.
     useEffect(() => {
@@ -683,10 +819,10 @@ const Asistente = () => {
     const botonCabecera = 'relative h-11 w-11 shrink-0 flex items-center justify-center rounded-xl text-[var(--color-text-muted)] hover:text-[var(--color-text)] hover:bg-[var(--glass-bg)] disabled:opacity-40';
 
     return (
-        <div className="flex flex-col h-[calc(100vh-8rem)] max-w-3xl mx-auto">
+        <div className={enPanel ? 'flex flex-col h-full min-h-0' : 'flex flex-col h-[calc(100vh-8rem)] max-w-3xl mx-auto'}>
             {/* Cabecera */}
             <div className="flex items-center gap-1 pb-3 border-b border-[var(--glass-border)]">
-                <Sparkles size={20} className="text-[var(--color-primary)] shrink-0 mr-1" />
+                {!enPanel && <Sparkles size={20} className="text-[var(--color-primary)] shrink-0 mr-1" />}
                 <div className="flex-1 min-w-0">
                     <h1 className="text-lg font-bold text-[var(--color-text)] truncate">VECI</h1>
                     {cupo && (
@@ -727,6 +863,7 @@ const Asistente = () => {
                     className={botonCabecera} title="Memoria del negocio" aria-label="Memoria del negocio">
                     <BookMarked size={20} />
                 </button>
+                {cabeceraExtra}
             </div>
 
             {panel && (
@@ -949,16 +1086,21 @@ const Asistente = () => {
 
             {/* La llamada con VECI: estado, tiempo, silenciar y colgar. */}
             {voz && (
-                <div data-prueba="llamada" className="mt-3 flex items-center gap-3 rounded-xl border border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 px-3 py-2">
+                <div data-prueba="llamada" className="mt-3 rounded-xl border border-[var(--color-primary)]/40 bg-[var(--color-primary)]/10 px-3 py-2 space-y-1">
+                <div className="flex items-center gap-3">
                     <span className={`h-3 w-3 shrink-0 rounded-full ${voz.silencio ? 'bg-[var(--color-text-muted)]'
                         : voz.estado === 'hablando' ? 'bg-[var(--color-primary)] animate-pulse'
-                            : voz.estado === 'escuchando' ? 'bg-green-500 animate-pulse' : 'bg-amber-400 animate-pulse'}`} />
+                            : ['escuchando', 'nombre'].includes(voz.estado) ? 'bg-green-500 animate-pulse' : 'bg-amber-400 animate-pulse'}`} />
                     <div className="flex-1 min-w-0">
                         <p className="text-sm font-semibold text-[var(--color-text)] truncate">
-                            {voz.silencio ? 'Micrófono silenciado' : ESTADO_VOZ[voz.estado] || 'Conectando…'}
+                            {voz.silencio ? 'Micrófono silenciado'
+                                : soloNombre && voz.estado === 'escuchando' ? ESPERA_NOMBRE
+                                    : ESTADO_VOZ[voz.estado] || 'Conectando…'}
                         </p>
-                        <p className="text-[11px] text-[var(--color-text-muted)] truncate">
-                            {voz.estado === 'conectando' ? 'Un momento' : `${reloj(Math.max(0, ahora - voz.desde) / 1000)} · puedes interrumpirla cuando quieras`}
+                        <p className="text-[11px] text-[var(--color-text-muted)] truncate" data-prueba="llamada-detalle">
+                            {voz.estado === 'conectando' ? 'Un momento'
+                                : soloNombre && ignorado && ahora - ignorado.en < IGNORADO_MS ? `No era para VECI: «${ignorado.texto}»`
+                                    : `${reloj(Math.max(0, ahora - voz.desde) / 1000)} · ${soloNombre ? 'dile «VECI» para hablarle o para cortarla' : 'puedes interrumpirla cuando quieras'}`}
                         </p>
                     </div>
                     <button type="button" onClick={silenciar} disabled={voz.estado === 'conectando'}
@@ -971,12 +1113,25 @@ const Asistente = () => {
                         <PhoneOff size={16} /> Colgar
                     </button>
                 </div>
+                {/* Con gente alrededor: que conteste (y se calle) solo si le dicen «VECI». */}
+                <button type="button" role="switch" aria-checked={soloNombre} onClick={alternarSoloNombre} disabled={voz.estado === 'conectando'}
+                    data-prueba="solo-nombre"
+                    className="w-full min-h-11 flex items-center gap-3 text-left disabled:opacity-40">
+                    <span className="flex-1 min-w-0">
+                        <span className="block text-xs font-semibold text-[var(--color-text)]">Solo cuando le digo «VECI»</span>
+                        <span className="block text-[11px] text-[var(--color-text-muted)]">Para cuando hay gente hablando cerca</span>
+                    </span>
+                    <span className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${soloNombre ? 'bg-[var(--color-primary)]' : 'bg-[var(--glass-border)]'}`}>
+                        <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${soloNombre ? 'left-[18px]' : 'left-0.5'}`} />
+                    </span>
+                </button>
+                </div>
             )}
 
             {/* Entrada */}
             <div className="pt-3 border-t border-[var(--glass-border)] space-y-2">
                 {/* Manos libres: llamarla diciendo «VECI». */}
-                {hayManosLibres() && hayVozVeci() && !voz && (
+                {!enPanel && hayManosLibres() && hayVozVeci() && !voz && (
                     <div className="flex items-center gap-2">
                         <button type="button" role="switch" aria-checked={manosLibres} onClick={alternarManosLibres} disabled={!online}
                             data-prueba="manos-libres"

@@ -17,13 +17,25 @@
 //
 // Lo que escribe luna solo PREPARA. Lo hace la persona, con el botón o con un «sí»:
 // confirmarPropuesta revisa que de verdad lo haya dicho (la transcripción).
+//
+// SOLO SI ME DICEN «VECI» (Kevin, 4-dic-2026, con gente en el local): la sesión no
+// contesta ni se calla sola (veciTurnos.js). Cada pedazo que se oye llega transcrito y
+// acá se decide: si la nombraron, se calla (si estaba hablando) y contesta lo que le
+// dijeron, sin el nombre; si no, se borra de la conversación y no pasa nada. Decir solo
+// «VECI» la deja escuchando unos segundos: lo siguiente no necesita el nombre. Los
+// pedazos los corta el navegador (veciEscucha.js): con la detección de OpenAI, cualquier
+// voz le cortaba el audio a VECI.
 
 import { respuestaCorta } from './respuestaCorta.js';
 import { paraDecir } from './cifrasEnPalabras.js';
+import { quitarNombre } from './despertarVeci.js';
+import { entradaDeAudio } from './veciTurnos.js';
 
 const MAX_VUELTAS = 6;                    // idas y vueltas con herramientas por pregunta
 const ESPERA_TRANSCRIPCION_MS = 4000;
 const REINTENTOS = 3;                     // ante el tope de OpenAI por minuto
+const VENTANA_MS = 8000;                  // tras decir solo «VECI»: lo siguiente va sin el nombre
+const ANTES_DE_LA_VENTANA_MS = 4000;      // «VECI… ¿cuánto vendí?» puede empezar antes de que llegue el «VECI» transcrito
 
 const mensajeSistema = (texto) => ({
     type: 'conversation.item.create',
@@ -51,6 +63,10 @@ export const esDespedida = (texto) => {
     const t = String(texto || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim();
     return !/[?¿]/.test(String(texto)) && t.split(' ').length <= 7 && DESPEDIDA.test(t);
 };
+// «VECI, para»: se calla y escucha, sin contestar. Contestándolo, probando (4-dic-2026),
+// la voz una vez lo tomó como despedida y colgó.
+const PARAR = /^(para|pare|parale|espera|esperate|espere|callate|calla|silencio|stop|basta|alto|detente|ya basta|ya para|ok para)$/;
+export const esParar = (texto) => PARAR.test(String(texto || '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/[^a-z ]/g, ' ').replace(/\s+/g, ' ').trim());
 const comparable = (t) => String(t).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/[^a-z0-9ñ ]/g, '').replace(/\s+/g, ' ').trim();
 
 /** Lo que dijo la voz en una respuesta. */
@@ -70,15 +86,17 @@ const dichoDe = (salida = []) => salida
  *   alConfirmar()                          la hace la pantalla → {success, texto | error}
  *   alCancelar()                           la descarta la pantalla
  *   moneda                                 para leer los montos («pesos», «soles»…)
+ *   soloNombre                             contesta solo si la nombran (ver arriba)
  *
  * Avisos: 'escuchando' | 'hablando' | 'pensando' (bool) | 'usuario_voz' {itemId, texto, listo}
  *         | 'parcial' {texto} | 'respuesta' {texto, propuesta, reportes, charla, error}
  *         | 'cupo' (cupo) | 'error' (texto)
+ *         | 'nombre' (la nombraron sola: escucha) | 'ignorado' {texto} (no era para ella)
  */
 export function crearMotor({
     enviar, servidor, alEvento = () => {}, propuestaActual = () => null,
     alConfirmar = async () => ({ success: false, error: 'Sin pantalla' }), alCancelar = async () => ({ success: true }),
-    moneda = 'CLP',
+    moneda = 'CLP', soloNombre: soloNombreAlAbrir = false, ventanaMs = VENTANA_MS,
 }) {
     let turno = null;         // la pregunta en curso
     let activa = false;       // hay una respuesta generándose
@@ -93,6 +111,13 @@ export function crearMotor({
     let despedida = false;    // la persona se despidió: colgar después de contestar
     let porColgar = false;
     let relojColgar = null;
+    // Solo si me dicen «VECI»:
+    let soloNombre = Boolean(soloNombreAlAbrir);
+    let inicioHabla = 0;              // cuándo empezó el pedazo que se está oyendo
+    const porRevisar = new Map();     // pedazo oído → cuándo empezó (se decide al llegar su texto)
+    let ventanaDesde = 0;             // escuchando sin el nombre, entre estas dos horas
+    let ventanaHasta = 0;
+    let relojVentana = null;
 
     const nuevoTurno = (extra = {}) => {
         // conLuna: ya se mostró la respuesta de luna (lo que lea la voz no se repite).
@@ -283,6 +308,84 @@ export function crearMotor({
         if (porCrear) { porCrear = false; crearRespuesta(); }
     }
 
+    // ── Solo si me dicen «VECI» ──────────────────────────────────────────
+    /** La nombraron sola (o recién se abrió la llamada): lo siguiente va sin el nombre. */
+    function abrirVentana(ms = ventanaMs) {
+        ventanaDesde = Date.now();
+        ventanaHasta = ventanaDesde + ms;
+        clearTimeout(relojVentana);
+        relojVentana = setTimeout(() => {
+            ventanaHasta = 0;
+            if (!cerrado && !turno && !activa && !pedida && !hablando) alEvento('escuchando');
+        }, ms);
+    }
+
+    /** Deja lo que estaba haciendo: la persona le habló a ella. */
+    function callarse() {
+        if (turno) turno.abandonado = true;
+        if (activa) enviar({ type: 'response.cancel', event_id: 'callar_' + Date.now() });
+        if (hablando) enviar({ type: 'output_audio_buffer.clear', event_id: 'callar_' + Date.now() });
+        if (porColgar) { porColgar = false; clearTimeout(relojColgar); }
+    }
+
+    /** Llegó el texto de un pedazo oído: ¿era para ella? */
+    function revisarPedazo(itemId, texto) {
+        const inicio = porRevisar.get(itemId);
+        porRevisar.delete(itemId);
+        const borrar = () => enviar({ type: 'conversation.item.delete', item_id: itemId, event_id: 'borrar_' + itemId });
+        if (!texto) { borrar(); return; }
+        const enVentana = ventanaHasta > 0 && inicio <= ventanaHasta && inicio >= ventanaDesde - ANTES_DE_LA_VENTANA_MS;
+        const { oido, resto } = quitarNombre(texto);
+        if (!oido && !enVentana) {
+            // Otra persona (o ella, sin nombrarla): ni contesta ni se calla, y no queda en
+            // la conversación de la voz.
+            borrar();
+            alEvento('ignorado', { texto });
+            return;
+        }
+        const dicho = oido ? resto : texto;
+        // Solo el nombre, o «para»: se calla y escucha lo que sigue.
+        if (!dicho || esParar(dicho)) {
+            borrar();
+            callarse();
+            abrirVentana();
+            alEvento('nombre');
+            return;
+        }
+        callarse();
+        ventanaHasta = 0;
+        clearTimeout(relojVentana);
+        nuevoTurno({ itemId });
+        ultimoDicho = { itemId, texto: dicho, esperas: [] };
+        despedida = esDespedida(dicho);
+        alEvento('usuario_voz', { itemId, texto: dicho, listo: true });
+        // La voz oye el audio entero: se le dice qué fue lo dicho a ella.
+        enviar(mensajeSistema(`La persona te dijo: «${dicho}». Si en el audio se oye algo más, es otra gente: no lo atiendas.`));
+        crearRespuesta();
+    }
+
+    /**
+     * La voz detectada en el navegador (veciEscucha.js), cuando los pedazos los corta él:
+     * 'empieza' | 'termina' (se manda el pedazo a transcribir) | 'limpia' (silencio: se
+     * descarta lo acumulado).
+     */
+    function oir(que) {
+        if (cerrado || !soloNombre) return;
+        if (que === 'empieza') inicioHabla = Date.now();
+        else if (que === 'termina') enviar({ type: 'input_audio_buffer.commit', event_id: 'cortar_' + Date.now() });
+        else if (que === 'limpia') enviar({ type: 'input_audio_buffer.clear', event_id: 'limpiar_' + Date.now() });
+    }
+
+    /** Cambia el modo en plena llamada. */
+    function ponerSoloNombre(si, { vozLocal = true } = {}) {
+        if (cerrado) return;
+        soloNombre = Boolean(si);
+        porRevisar.clear();
+        ventanaHasta = 0;
+        clearTimeout(relojVentana);
+        enviar({ type: 'session.update', session: { type: 'realtime', audio: { input: entradaDeAudio(soloNombre, { vozLocal }) } } });
+    }
+
     // ── Los eventos de la sesión ─────────────────────────────────────────
     function recibir(ev) {
         if (cerrado || !ev?.type) return;
@@ -305,6 +408,8 @@ export function crearMotor({
                 break;
             }
             case 'input_audio_buffer.speech_started':
+                // Solo si me dicen «VECI»: hablar no cambia nada hasta saber qué se dijo.
+                if (soloNombre) { inicioHabla = Date.now(); break; }
                 // Habla encima: si había una pregunta en curso, queda atrás.
                 if (turno) turno.abandonado = true;
                 // Y si se estaba despidiendo, sigue la conversación.
@@ -313,6 +418,7 @@ export function crearMotor({
                 alEvento('escuchando');
                 break;
             case 'input_audio_buffer.committed': {
+                if (soloNombre) { porRevisar.set(ev.item_id, inicioHabla || Date.now()); break; }
                 const anterior = turno;
                 nuevoTurno({ itemId: ev.item_id });
                 if (anterior && anterior !== turno) anterior.abandonado = true;
@@ -324,6 +430,7 @@ export function crearMotor({
             case 'conversation.item.input_audio_transcription.completed':
             case 'conversation.item.input_audio_transcription.failed': {
                 const texto = ev.type.endsWith('completed') ? String(ev.transcript || '').trim() : '';
+                if (porRevisar.has(ev.item_id)) { revisarPedazo(ev.item_id, texto); break; }
                 if (ultimoDicho?.itemId === ev.item_id) {
                     ultimoDicho.texto = texto;
                     ultimoDicho.esperas.splice(0).forEach((f) => f(texto));
@@ -348,6 +455,9 @@ export function crearMotor({
                 break;
             case 'error': {
                 const msg = ev.error?.message || 'Error de VECI';
+                // Callarla justo cuando ya había terminado, borrar un pedazo que ya no está o
+                // mandar un pedazo vacío: no pasa nada.
+                if (/^(callar|borrar|cortar|limpiar)_/.test(ev.error?.event_id || '') || ev.error?.code === 'response_cancel_not_active') break;
                 // Pedir una respuesta con otra en curso: se pide de nuevo al terminar.
                 if (/active response|already has an active/i.test(msg)) { pedida = false; porCrear = true; break; }
                 console.warn('[veci]', ev.error);
@@ -386,6 +496,8 @@ export function crearMotor({
         nuevoTurno({ saludo: true });
         pedida = true;
         enviar({ type: 'response.create', response: { instructions: 'Contesta solo «Dime, te escucho» o algo igual de corto, en español de Chile. Nada más.' } });
+        // Lo que diga después del «dime» no necesita el nombre (más lo que dura el «dime»).
+        if (soloNombre) abrirVentana(ventanaMs + 3000);
     }
 
     /** Algo que la voz tiene que saber, sin que conteste (p. ej. «confirmó con el botón»). */
@@ -395,13 +507,15 @@ export function crearMotor({
         if (cerrado) return;
         cerrado = true;
         clearTimeout(relojColgar);
+        clearTimeout(relojVentana);
         // Los segundos que quedaron sin anotar.
         reportar(turno || { uso: usoVacio() });
         turno = null;
     }
 
     return {
-        recibir, avisar, avisarPropuesta, preguntarTexto, saludar, cerrar,
+        recibir, avisar, avisarPropuesta, preguntarTexto, saludar, cerrar, ponerSoloNombre, oir,
         get ocupado() { return Boolean(turno) || activa || pedida; },
+        get soloNombre() { return soloNombre; },
     };
 }

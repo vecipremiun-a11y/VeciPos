@@ -30,6 +30,7 @@ import {
     ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, minutosDeVoz,
     TOPE_POR_MIN, CUPO_MENSUAL, VOZ_MINUTOS_MES,
 } from '../_lib/aiGuards.js';
+import { entradaDeAudio } from '../../src/lib/veciTurnos.js';
 
 // El modelo se puede cambiar sin tocar código (VECI_MODELO en Vercel), pero solo a uno
 // de estos dos: los que tienen precio en aiGuards.js y se probaron.
@@ -58,8 +59,10 @@ export const INSTRUCCIONES_VOZ = [
     'Antes de llamarla di algo muy breve, como «déjame revisar».',
     'Cuando vuelva la respuesta, léela en voz alta tal cual viene. Las cifras ya vienen escritas en palabras: dilas palabra por palabra, sin cambiar, quitar ni agregar ninguna, y sin redondear. Puedes acortar las frases que no tienen cifras. Si trae un error, dilo con tus palabras.',
     'Si quedó algo preparado para confirmar, pregunta si lo confirma. Si la persona responde que sí, llama a confirmarPropuesta; si dice que no, llama a cancelarPropuesta; si pide un cambio, pásalo a consultarVeci. Nunca confirmes por tu cuenta.',
-    'Si preguntan qué puedes hacer o cómo se hace algo en POSVECI, también pásalo a consultarVeci.',
+    'Si preguntan qué puedes hacer, cómo se hace algo en POSVECI o qué es algo de la pantalla que tienen abierta, también pásalo a consultarVeci: ella ve esa pantalla.',
     'Si no entendiste lo que dijo, pídele que lo repita. Si te interrumpe, deja lo que estabas diciendo y atiende lo nuevo.',
+    // Kevin, 4-dic-2026: con gente en el local, VECI contestaba lo que hablaban los clientes.
+    'Puede haber otras personas hablando cerca (clientes, gente del local): atiende solo lo que te dicen a ti.',
     'Solo saludos o charla sin nada del negocio («hola», «¿me escuchas?», «gracias»): contesta tú, en una frase.',
     'Cuando la persona se despide o dice que ya no necesita nada («chao», «gracias, eso es todo»), despídete en una frase corta y llama a colgar.',
     // Probándolo (3-dic-2026) dijo «lo haré a través de consultarVeci, que es quien tiene los datos».
@@ -94,8 +97,12 @@ export const HERRAMIENTAS_VOZ = [
     },
 ];
 
-/** La sesión que se abre con OpenAI: solo voz, con turnos e interrupciones. */
-export function configuracionDeSesion() {
+/**
+ * La sesión que se abre con OpenAI: solo voz, con turnos e interrupciones.
+ * soloNombre: contesta y se calla solo si la nombran; vozLocal: los pedazos los corta
+ * el navegador (veciTurnos.js).
+ */
+export function configuracionDeSesion({ soloNombre = false, vozLocal = false } = {}) {
     return {
         type: 'realtime',
         model: modeloDeVeci(),
@@ -105,13 +112,7 @@ export function configuracionDeSesion() {
         output_modalities: ['audio'],
         max_output_tokens: 4096,
         audio: {
-            input: {
-                // Lo que dice la persona queda escrito en la conversación guardada.
-                transcription: { model: 'gpt-4o-mini-transcribe', language: 'es' },
-                // far_field: el teléfono o el notebook sobre el mesón, no un audífono.
-                noise_reduction: { type: 'far_field' },
-                turn_detection: { type: 'semantic_vad', eagerness: 'auto', create_response: true, interrupt_response: true },
-            },
+            input: entradaDeAudio(soloNombre, { vozLocal }),
             output: { voice: VOZ_VECI },
         },
         tracing: null,
@@ -157,7 +158,7 @@ async function abrir(turso, session, companyId, body) {
 
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) throw new Error('Falta OPENAI_API_KEY');
-    const sesion = configuracionDeSesion();
+    const sesion = configuracionDeSesion({ soloNombre: body.soloNombre === true, vozLocal: body.vozLocal === true });
     const form = new FormData();
     form.set('sdp', sdp);
     form.set('session', JSON.stringify(sesion));

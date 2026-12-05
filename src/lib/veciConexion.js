@@ -7,6 +7,7 @@
 // escrito no pasa por acá, va directo a luna (/api/ai/consultar). Ver veciMotor.js.
 
 import { crearMotor } from './veciMotor.js';
+import { escucharPedazos } from './veciEscucha.js';
 
 const ESPERA_CANAL_MS = 15_000;
 
@@ -32,9 +33,10 @@ export const hayVozVeci = () => typeof window !== 'undefined'
  * OpenAI), después la llamada. Devuelve la llamada en curso o { error, codigo, cupo }.
  *
  * consultar({pregunta, itemId}) es la pantalla preguntándole a luna, con la
- * conversación y la propuesta que tiene a la vista.
+ * conversación y la propuesta que tiene a la vista. soloNombre: contesta solo si la
+ * nombran (con gente alrededor; ver veciTurnos.js).
  */
-export async function llamarVeci({ companyId, moneda, alEvento, consultar, propuestaActual, alConfirmar, alCancelar, alCortarse }) {
+export async function llamarVeci({ companyId, moneda, alEvento, consultar, propuestaActual, alConfirmar, alCancelar, alCortarse, soloNombre = false }) {
     if (!hayVozVeci()) {
         return { error: 'Este navegador no permite hablar con VECI. Prueba con Chrome o Edge actualizados.' };
     }
@@ -56,9 +58,15 @@ export async function llamarVeci({ companyId, moneda, alEvento, consultar, propu
 
     let cerrada = false;
     let motor = null;
+    // Solo si me dicen «VECI»: el navegador corta los pedazos (veciEscucha.js). Si no
+    // puede analizar el audio, queda la detección de OpenAI (vozLocal = false).
+    const avisosDeVoz = { alEmpezar: () => motor?.oir('empieza'), alTerminar: () => motor?.oir('termina'), alLimpiar: () => motor?.oir('limpia') };
+    let pararEscucha = soloNombre ? await escucharPedazos(microfono, avisosDeVoz) : null;
     const cerrar = (motivo = null) => {
         if (cerrada) return;
         cerrada = true;
+        pararEscucha?.();
+        pararEscucha = null;
         motor?.cerrar();
         microfono.getTracks().forEach((t) => t.stop());
         try { canal.close(); } catch { /* ya cerrado */ }
@@ -70,7 +78,7 @@ export async function llamarVeci({ companyId, moneda, alEvento, consultar, propu
     try {
         const oferta = await pc.createOffer();
         await pc.setLocalDescription(oferta);
-        const d = await llamarServidor({ accion: 'abrir', companyId, sdp: oferta.sdp });
+        const d = await llamarServidor({ accion: 'abrir', companyId, sdp: oferta.sdp, soloNombre: Boolean(soloNombre), vozLocal: Boolean(pararEscucha) });
         if (!d.success) { cerrar(); return { error: d.message || d.error || 'No se pudo llamar a VECI.', codigo: d.error, cupo: d.cupo }; }
         await pc.setRemoteDescription({ type: 'answer', sdp: d.sdp });
         await new Promise((ok, mal) => {
@@ -85,7 +93,7 @@ export async function llamarVeci({ companyId, moneda, alEvento, consultar, propu
                 consultar,
                 uso: (p) => llamarServidor({ accion: 'uso', companyId, ...p }),
             },
-            alEvento, propuestaActual, alConfirmar, alCancelar, moneda,
+            alEvento, propuestaActual, alConfirmar, alCancelar, moneda, soloNombre,
         });
         canal.addEventListener('message', (m) => {
             try { motor.recibir(JSON.parse(m.data)); } catch { /* evento ilegible */ }
@@ -103,6 +111,12 @@ export async function llamarVeci({ companyId, moneda, alEvento, consultar, propu
             avisarPropuesta: (p) => motor.avisarPropuesta(p),
             preguntarTexto: (t) => motor.preguntarTexto(t),
             saludar: () => motor.saludar(),
+            async ponerSoloNombre(si) {
+                if (cerrada) return;
+                if (si && !pararEscucha) pararEscucha = await escucharPedazos(microfono, avisosDeVoz);
+                if (!si) { pararEscucha?.(); pararEscucha = null; }
+                motor.ponerSoloNombre(si, { vozLocal: Boolean(pararEscucha) });
+            },
             get ocupado() { return motor.ocupado; },
             get abierta() { return !cerrada; },
             silenciar(si) { microfono.getAudioTracks().forEach((t) => { t.enabled = !si; }); },

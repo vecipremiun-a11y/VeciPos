@@ -53,7 +53,7 @@ const CompanySwitcher = () => {
         return (
             <div className="flex items-center gap-2 px-3 py-1.5 bg-white/5 rounded-full border border-white/10 text-sm text-[var(--color-text-muted)]">
                 <Building2 size={14} className="shrink-0" />
-                <span className="font-medium truncate max-w-[100px] sm:max-w-[150px]">{nombreDeEmpresa(currentCompany, companyFantasyNames)}</span>
+                <span className="font-medium truncate max-w-[80px] sm:max-w-[150px]">{nombreDeEmpresa(currentCompany, companyFantasyNames)}</span>
             </div>
         );
     }
@@ -67,7 +67,7 @@ const CompanySwitcher = () => {
                 <div className="p-1 bg-indigo-500/20 rounded-full text-indigo-400 shrink-0">
                     <Building2 size={14} />
                 </div>
-                <span className="font-medium text-[var(--color-text)] truncate max-w-[100px] sm:max-w-[150px]">
+                <span className="font-medium text-[var(--color-text)] truncate max-w-[80px] sm:max-w-[150px]">
                     {nombreDeEmpresa(currentCompany, companyFantasyNames)}
                 </span>
                 <ChevronDown size={14} className={`text-[var(--color-text-muted)] transition-transform shrink-0 ${isOpen ? 'rotate-180' : ''}`} />

@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { Outlet, NavLink, useNavigate, useLocation } from 'react-router-dom';
-import { LayoutDashboard, ShoppingCart, Package, Users, Settings, LogOut, Menu, FileText, History, ChevronDown, ChevronRight, Box, Tag, Tags, Truck, ClipboardList, Clock, DollarSign, ArrowLeftRight, ShoppingBag, Receipt, Clipboard, TrendingUp, CakeSlice, Percent, ChefHat, Briefcase, ShieldCheck, ClipboardCheck, Gift, Stamp, PieChart as PieChartIcon, CloudOff, Trophy, CreditCard, Crown, Building2, Smartphone, Scale, Wrench, WalletCards, Store, Bike, MapPin, Navigation, Sparkles, Megaphone, Factory } from 'lucide-react';
+import { LayoutDashboard, ShoppingCart, Package, Users, Settings, LogOut, Menu, FileText, History, ChevronDown, ChevronRight, Box, Tag, Tags, Truck, ClipboardList, Clock, DollarSign, ArrowLeftRight, ShoppingBag, Receipt, Clipboard, TrendingUp, CakeSlice, Percent, ChefHat, Briefcase, ShieldCheck, ClipboardCheck, Gift, Stamp, PieChart as PieChartIcon, CloudOff, Trophy, CreditCard, Crown, Building2, Smartphone, Scale, Wrench, WalletCards, Store, Bike, MapPin, Navigation, Sparkles, Megaphone, Factory, AudioLines, PhoneOff, X, Loader2 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import { cn } from '../lib/utils';
@@ -9,6 +9,7 @@ import CompanySwitcher from '../components/CompanySwitcher';
 import BotonModoOffline from '../components/BotonModoOffline';
 import { pendingOpsApi } from '../lib/db/localdb';
 import NotificationBell from '../components/NotificationBell';
+import { escucharNombre, hayManosLibres } from '../lib/despertarVeci';
 import InterruptorTema from '../components/InterruptorTema';
 import MarcaEmpresa from '../components/MarcaEmpresa';
 import SupportWidget from '../components/SupportWidget';
@@ -17,6 +18,11 @@ import { usePermissions } from '../hooks/usePermissions';
 import { useCompanyFeatures } from '../hooks/useCompanyFeatures';
 import { getModuleByKey } from '../constants/modules';
 import { createSmartInterval } from '../lib/smartPolling';
+
+// VECI en un panel, desde cualquier pantalla. Es la misma pantalla de la pestaña VECI
+// (y el mismo pedazo de código, que se carga recién al abrirlo).
+const Asistente = lazy(() => import('../pages/Asistente'));
+const ESTADO_VECI = { escuchando: 'escuchando', nombre: 'escuchando', hablando: 'hablando', pensando: 'revisando', silencio: 'micrófono silenciado', conectando: 'conectando' };
 
 // Badge de bloqueo del menú: corona dorada = requiere plan Profesional;
 // "APP" = complemento del Marketplace. Compacto para no cortar el label.
@@ -193,9 +199,88 @@ const MainLayout = () => {
     const { can } = usePermissions();
     const { isModuleLocked } = useCompanyFeatures();
 
+    // ── VECI desde cualquier pantalla ────────────────────────────────────
+    // El botón de la barra de arriba abre VECI en un panel y empieza a hablar. Con la
+    // llamada en curso el panel se puede minimizar y seguir trabajando; lo hablado queda
+    // en la conversación de la pestaña VECI. En la pestaña misma, el botón llama ahí.
+    const [veci, setVeci] = useState(null);               // null | 'abierto' | 'minimizado'
+    const [veciLlamada, setVeciLlamada] = useState(null); // estado de la llamada, o null
+    const enPestanaVeci = location.pathname === '/asistente';
+    React.useEffect(() => {
+        const alCambiar = (e) => setVeciLlamada(e.detail?.activa ? (e.detail.estado || 'conectando') : null);
+        window.addEventListener('veci:estado', alCambiar);
+        return () => window.removeEventListener('veci:estado', alCambiar);
+    }, []);
+    // Dos VECI a la vez guardarían la misma conversación cada una por su lado: en la
+    // pestaña, el panel se cierra (lo hablado ya quedó en la conversación).
+    React.useEffect(() => { if (enPestanaVeci) setVeci(null); }, [enPestanaVeci]);
+    // Minimizada y sin llamada: no queda nada que mostrar.
+    React.useEffect(() => { if (veci === 'minimizado' && !veciLlamada) setVeci(null); }, [veci, veciLlamada]);
+    // Sin la App de IA el botón no aparece: la pestaña VECI del menú muestra cómo activarla.
+    const puedeVeci = can('ai.use') && !isModuleLocked('ai');
+    const [veciInicio, setVeciInicio] = useState(null);   // con qué parte la llamada del panel
+    // Pide hablar. llamada: { porNombre, primera } si la llamaron diciendo «VECI».
+    const hablarConVeci = (llamada = {}) => {
+        if (enPestanaVeci || veci) window.dispatchEvent(new CustomEvent('veci:hablar', { detail: llamada }));
+        if (!enPestanaVeci) {
+            if (!veci) setVeciInicio(llamada);   // si no estaba, se abre y llama sola
+            setVeci('abierto');
+        }
+    };
+
+    // ── Manos libres en cualquier pantalla ───────────────────────────────
+    // Kevin (4-dic-2026): «estoy navegando por los menús y digo "hola VECI, ayúdame" y VECI
+    // conecta la llamada». Se prende en la pestaña VECI y queda en este equipo. Escuchar el
+    // nombre lo hace el navegador (gratis); recién al oírlo se abre la llamada, que es lo
+    // que cuesta. En la pestaña VECI escucha la pestaña misma; acá, en el resto. Se pausa
+    // con una llamada en curso, dictando, sin internet o con la app en segundo plano.
+    const [manosLibres, setManosLibres] = useState(() => { try { return localStorage.getItem('veci_manos_libres') === '1'; } catch { return false; } });
+    const [dictandoVeci, setDictandoVeci] = useState(false);
+    const [appVisible, setAppVisible] = useState(() => document.visibilityState === 'visible');
+    const [conRed, setConRed] = useState(() => navigator.onLine !== false);
+    const [esperandoNombre, setEsperandoNombre] = useState(false);
+    React.useEffect(() => {
+        const alManos = (e) => setManosLibres(Boolean(e.detail?.si));
+        const alDictar = (e) => setDictandoVeci(Boolean(e.detail?.activo));
+        const alVer = () => setAppVisible(document.visibilityState === 'visible');
+        const alRed = () => setConRed(navigator.onLine !== false);
+        window.addEventListener('veci:manos-libres', alManos);
+        window.addEventListener('veci:dictando', alDictar);
+        document.addEventListener('visibilitychange', alVer);
+        window.addEventListener('online', alRed);
+        window.addEventListener('offline', alRed);
+        return () => {
+            window.removeEventListener('veci:manos-libres', alManos);
+            window.removeEventListener('veci:dictando', alDictar);
+            document.removeEventListener('visibilitychange', alVer);
+            window.removeEventListener('online', alRed);
+            window.removeEventListener('offline', alRed);
+        };
+    }, []);
+    const hablarConVeciRef = React.useRef(hablarConVeci);
+    hablarConVeciRef.current = hablarConVeci;
+    React.useEffect(() => {
+        if (!puedeVeci || !manosLibres || enPestanaVeci || veciLlamada || dictandoVeci || !appVisible || !conRed || !hayManosLibres()) {
+            setEsperandoNombre(false);
+            return undefined;
+        }
+        setEsperandoNombre(true);
+        return escucharNombre({
+            alOir: (resto) => { setEsperandoNombre(false); hablarConVeciRef.current({ porNombre: true, primera: resto }); },
+            // Sin permiso o sin servicio: se apaga. En la pestaña VECI se ve por qué.
+            alError: (texto) => {
+                console.warn('[veci] manos libres:', texto);
+                setManosLibres(false);
+                try { localStorage.setItem('veci_manos_libres', '0'); } catch { /* sin almacenamiento */ }
+            },
+        });
+    }, [puedeVeci, manosLibres, enPestanaVeci, veciLlamada, dictandoVeci, appVisible, conRed]);
+
     // Static Navigation Items
     const allNavItems = [
         { icon: LayoutDashboard, label: 'Dashboard', path: '/dashboard', permission: 'dashboard.view', moduleKey: 'dashboard' },
+        // Pestaña propia (Kevin, 4-dic-2026): antes estaba dentro de Reportes.
+        { icon: Sparkles, label: 'VECI · Asistente', path: '/asistente', permission: 'ai.use', moduleKey: 'ai' },
         { icon: ShoppingCart, label: 'Ventas (POS)', path: '/pos', permission: 'pos.access', moduleKey: 'pos' },
         { icon: CloudOff, label: 'Ventas Offline', path: '/offline-sales', permission: 'pos.access', moduleKey: 'offline_sales' },
         { icon: Users, label: 'Clientes', path: '/clients', permission: 'clients.view', moduleKey: 'clients' },
@@ -247,9 +332,6 @@ const MainLayout = () => {
             label: 'Reportes',
             moduleKey: 'reports',
             subItems: [
-                // Primero a propósito: el asistente responde en una pregunta lo que
-                // en los reportes de abajo son varios clics y saber dónde mirar.
-                { icon: Sparkles, label: 'VECI · Asistente', path: '/asistente', permission: 'ai.use', moduleKey: 'ai' },
                 {
                     icon: ShoppingCart, label: 'Ventas', isSubgroup: true,
                     children: [
@@ -345,6 +427,19 @@ const MainLayout = () => {
         }
         return { ...item, isLocked: itemLocked, subItems };
     });
+
+    // La pantalla abierta con su camino en el menú («Configuración › Medios de Pago»). VECI
+    // la lee desde el panel para ayudar con lo que se ve (Asistente.jsx, pantallaAbierta).
+    const tituloPantalla = (() => {
+        for (const item of navItems) {
+            if (item.path === location.pathname) return item.label;
+            for (const sub of item.subItems || []) {
+                if (sub.path === location.pathname) return `${item.label} › ${sub.label}`;
+                for (const hijo of sub.children || []) if (hijo.path === location.pathname) return `${item.label} › ${sub.label} › ${hijo.label}`;
+            }
+        }
+        return '';
+    })();
 
     const toggleSubmenu = (label) => {
         if (!isSidebarOpen) setIsSidebarOpen(true);
@@ -623,7 +718,7 @@ const MainLayout = () => {
                             return (
                                 <div className="flex items-center gap-2">
                                     {isMobile && activeItem?.icon && (
-                                        <activeItem.icon size={20} className="text-[var(--color-primary)]" />
+                                        <activeItem.icon size={20} className="hidden min-[380px]:block text-[var(--color-primary)]" />
                                     )}
                                     <h2 className={cn(
                                         "font-bold text-[var(--color-text)]",
@@ -642,7 +737,7 @@ const MainLayout = () => {
                         })()}
                     </div>
 
-                    <div className="flex items-center gap-2 md:gap-4 shrink-0">
+                    <div className="flex items-center gap-1 sm:gap-2 md:gap-4 shrink-0">
                         {/* Modo offline manual.
                             Vive en la barra de arriba, junto al selector de empresa,
                             y no dentro del POS: cuando las ventas se traban hay que
@@ -657,6 +752,29 @@ const MainLayout = () => {
 
                         {/* Día / noche, de acceso rápido (solo escritorio). */}
                         <InterruptorTema />
+
+                        {/* VECI: hablarle desde cualquier pantalla. */}
+                        {puedeVeci && (
+                            <button type="button" onClick={() => hablarConVeci()} data-prueba="veci-barra"
+                                className={cn('relative h-10 w-10 shrink-0 flex items-center justify-center rounded-full transition-colors',
+                                    veciLlamada ? 'bg-[var(--color-primary)]/15 text-[var(--color-primary)]' : 'text-[var(--color-text-muted)] hover:text-[var(--color-primary)] hover:bg-[var(--color-surface-hover)]')}
+                                title={veciLlamada ? `VECI: en llamada (${ESTADO_VECI[veciLlamada] || 'en curso'})` : esperandoNombre ? 'Hablar con VECI · manos libres: di «VECI»' : 'Hablar con VECI'}
+                                aria-label={veciLlamada ? 'VECI: en llamada' : esperandoNombre ? 'Hablar con VECI (escuchando su nombre)' : 'Hablar con VECI'}>
+                                <AudioLines size={20} />
+                                {veciLlamada && <span className={cn('absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full animate-pulse', veciLlamada === 'hablando' ? 'bg-[var(--color-primary)]' : 'bg-green-500')} />}
+                                {/* Manos libres: escuchando su nombre. */}
+                                {!veciLlamada && esperandoNombre && <span data-prueba="veci-oreja" className="absolute bottom-1.5 right-1.5 h-2 w-2 rounded-full border-2 border-green-500" />}
+                            </button>
+                        )}
+                        {/* Minimizada: colgar sin abrirla (en el computador; en el teléfono la barra no da
+                            para otro botón: se toca VECI y se cuelga ahí). */}
+                        {puedeVeci && !isMobile && veci === 'minimizado' && veciLlamada && (
+                            <button type="button" onClick={() => window.dispatchEvent(new Event('veci:colgar'))} data-prueba="veci-colgar"
+                                className="h-10 w-10 shrink-0 flex items-center justify-center rounded-full bg-red-600 text-white hover:opacity-90"
+                                title="Colgar a VECI" aria-label="Colgar a VECI">
+                                <PhoneOff size={18} />
+                            </button>
+                        )}
 
                         {/* Notification Bell */}
                         <NotificationBell />
@@ -685,12 +803,34 @@ const MainLayout = () => {
                 </header>
 
                 {/* Content Area */}
-                <main className="flex-1 overflow-auto p-2 lg:p-6 relative">
+                <main className="flex-1 overflow-auto p-2 lg:p-6 relative" data-pantalla={tituloPantalla} data-pantalla-ruta={location.pathname}>
                     <div className="absolute top-[20%] right-[10%] w-[300px] h-[300px] rounded-full bg-[var(--color-primary)] opacity-5 blur-[80px] pointer-events-none"></div>
                     <Outlet />
                 </main>
             </main>
 
+            {/* VECI en panel: a la derecha en el computador, bajo la barra (se sigue trabajando al lado),
+                a pantalla completa en el teléfono. Minimizado sigue montado: la llamada sigue. */}
+            {veci && !enPestanaVeci && (
+                <div data-prueba="veci-panel" className={cn(
+                    'fixed z-50 flex flex-col bg-[var(--color-background)] p-3',
+                    isMobile ? 'inset-0' : 'top-16 right-0 bottom-0 w-[420px] border-l border-[var(--glass-border)] shadow-2xl',
+                    veci === 'minimizado' && 'hidden'
+                )}>
+                    <Suspense fallback={<div className="flex-1 flex items-center justify-center text-[var(--color-text-muted)]"><Loader2 size={24} className="animate-spin" /></div>}>
+                        <Asistente enPanel hablarAlAbrir llamadaInicial={veciInicio} cabeceraExtra={veciLlamada ? (
+                            <button type="button" onClick={() => setVeci('minimizado')} className="h-11 w-11 shrink-0 flex items-center justify-center rounded-xl text-[var(--color-text-muted)] hover:text-[var(--color-text)] hover:bg-[var(--glass-bg)]"
+                                title="Minimizar: la llamada sigue" aria-label="Minimizar: la llamada sigue">
+                                <ChevronDown size={22} />
+                            </button>
+                        ) : (
+                            <button type="button" onClick={() => setVeci(null)} className="h-11 w-11 shrink-0 flex items-center justify-center rounded-xl text-[var(--color-text-muted)] hover:text-[var(--color-text)] hover:bg-[var(--glass-bg)]" title="Cerrar" aria-label="Cerrar">
+                                <X size={22} />
+                            </button>
+                        )} />
+                    </Suspense>
+                </div>
+            )}
             {/* Widget de Soporte flotante */}
             <SupportWidget />
 

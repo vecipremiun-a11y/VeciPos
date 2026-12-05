@@ -18,7 +18,8 @@ export const hayManosLibres = () => Boolean(Reconocimiento);
 
 // «VECI» es una palabra inventada: el reconocimiento la escribe de varias formas. Estas
 // se aceptan en cualquier parte de la frase.
-const NOMBRE = /^(veci|vecy|vecci|vechi|veshi|vesi|beci|becy|becci|bechi|besi|bessi|bessie|bessy|becky|vecky|betsy|bc|vc)$/;
+// «pesi», «pessi», «desci»: como escribió el nombre la transcripción de la llamada (4-dic-2026).
+const NOMBRE = /^(veci|vecy|vecci|vechi|veshi|vesi|beci|becy|becci|bechi|besi|bessi|bessie|bessy|becky|vecky|betsy|bc|vc|pesi|pessi|desci|dessi)$/;
 // Y al principio de la frase («VECI, …» u «oye VECI, …»), también lo que SUENA igual:
 // b = v, ce/ci = se/si, ck = k, y final = i. Así entran las formas que no se nos
 // ocurrieron, sin abrir la puerta a palabras comunes que suenan casi igual.
@@ -35,27 +36,75 @@ function distancia(a, b) {
     }
     return d[a.length][b.length];
 }
-const suenaAVeci = (w) => {
+// primera: la primera palabra de la frase. Ahí la transcripción de la llamada también lo
+// escribió con p o d, o con una sílaba de más: «Pessi», «Desci», «pecesí» (4-dic-2026).
+// Solo ahí: «¿qué decí?» no la llama. Y siempre con su s y terminado en i: «decía», «pesé»,
+// «pesa», «pedí» o «bebí» tampoco. «Pepsi» se pide en cualquier almacén.
+const NO_ES = new Set(['pepsi']);
+const suenaAVeci = (w, primera = false) => {
+    if (NO_ES.has(w)) return false;
+    let s = comoSuena(w);
+    if (primera) s = s.replace(/^[pd]/, 'v').replace(/(es)+/g, 'es');
+    return w.length >= 3 && w.length <= 7 && s.startsWith('v') && s.endsWith('i') && s.includes('s') && !PARECIDAS.has(s) && distancia(s, 'vesi') <= 1;
+};
+// En cualquier parte de la frase: «vesi» con otra primera letra, nada más. Así lo escribió
+// la transcripción también al final («Ya, gracias, Fesy. Chao.», 4-dic-2026). Con d solo
+// al principio («¿qué decí?» no la llama).
+const esVesi = (w, primera = false) => {
     const s = comoSuena(w);
-    return w.length >= 3 && w.length <= 7 && !PARECIDAS.has(s) && distancia(s, 'vesi') <= 1;
+    return w.length >= 3 && w.length <= 7 && !NO_ES.has(w) && (primera ? /^[vpfd]/ : /^[vpf]/).test(s)
+        && ('v' + s.slice(1)).replace(/(es)+/g, 'es') === 'vesi';
 };
 
-/** ¿Dijo «VECI»? Y lo que dijo después del nombre, si dijo algo. */
-export function buscarNombre(texto) {
+const partir = (texto) => {
     const original = String(texto || '').trim().split(/\s+/).filter(Boolean);
-    const palabras = original.map((w) => sinTilde(w).replace(/[^a-z]/g, ''));
+    return { original, palabras: original.map((w) => sinTilde(w).replace(/[^a-z]/g, '')) };
+};
+
+/** Dónde está el nombre: { desde, hasta } en palabras (dos si vino partido), o null. */
+function ubicarNombre(palabras) {
     // Las primeras palabras de verdad (sin «oye», «hola»): ahí va el nombre al llamarla.
     const inicio = [];
     for (let i = 0; i < palabras.length && inicio.length < 2; i++) if (palabras[i] && !SALUDOS.has(palabras[i])) inicio.push(i);
-    let i = palabras.findIndex((w) => NOMBRE.test(w));
-    if (i < 0) i = inicio.find((k) => suenaAVeci(palabras[k])) ?? -1;
+    let i = palabras.findIndex((w, k) => NOMBRE.test(w) || esVesi(w, k === inicio[0]));
+    if (i < 0) i = inicio.find((k) => suenaAVeci(palabras[k], k === inicio[0])) ?? -1;
+    if (i >= 0) return { desde: i, hasta: i };
     // Partido en dos al principio: «vez y», «be si».
     const k = inicio[0];
-    if (i < 0 && k != null && palabras[k + 1] && suenaAVeci(palabras[k] + palabras[k + 1])) i = k + 1;
-    if (i < 0) return { oido: false, resto: '' };
+    if (k != null && palabras[k + 1] && suenaAVeci(palabras[k] + palabras[k + 1], true)) return { desde: k, hasta: k + 1 };
+    return null;
+}
+
+/** ¿Dijo «VECI»? Y lo que dijo después del nombre, si dijo algo. */
+export function buscarNombre(texto) {
+    const { original, palabras } = partir(texto);
+    const n = ubicarNombre(palabras);
+    if (!n) return { oido: false, resto: '' };
     // Lo que sigue, tal como vino (con tildes y signos), sin la coma del vocativo.
-    const resto = original.slice(i + 1).join(' ').replace(/^[\s,.:;!¡]+/, '').trim();
+    const resto = original.slice(n.hasta + 1).join(' ').replace(/^[\s,.:;!¡]+/, '').trim();
     return { oido: true, resto };
+}
+
+// «Oye VECI», «hola VECI»: es llamarla, no parte del pedido. «Ya» sí cuenta («ya, VECI» = sí).
+const LLAMADOS = new Set(['oye', 'hola', 'ey', 'oiga', 'alo', 'ah', 'eh']);
+const recortar = (ws) => ws.join(' ').replace(/^[\s,.:;!¡]+/, '').replace(/[\s,.:;]+$/, '').trim();
+
+/**
+ * Para la llamada en modo «solo si me dicen VECI» (veciMotor.js): ¿la nombró? y lo que
+ * le dijo, sin el nombre.
+ *   «VECI, ¿cuánto vendí hoy?» → «¿cuánto vendí hoy?»
+ *   «Sí, VECI.» → «Sí»            «oye VECI, para» → «para»
+ * Si el nombre viene tarde («…un kilo de pan. VECI, ¿cuánto vendí?»), lo de antes suele
+ * ser otra persona: vale lo de después.
+ */
+export function quitarNombre(texto) {
+    const { original, palabras } = partir(texto);
+    const n = ubicarNombre(palabras);
+    if (!n) return { oido: false, resto: String(texto || '').trim() };
+    const antes = recortar(original.slice(0, n.desde).filter((_, j) => !LLAMADOS.has(palabras[j])));
+    const despues = recortar(original.slice(n.hasta + 1));
+    if (n.desde > 2) return { oido: true, resto: despues || antes };
+    return { oido: true, resto: [antes, despues].filter(Boolean).join(', ') };
 }
 
 const ESPERA_FINAL_MS = 1500;   // oyó el nombre: tanto espera a que termine la frase

@@ -205,6 +205,110 @@ $18.000), contestó una pregunta entremedio sin perder la lista, sumó queso a $
 saco de papa (50 kg, $36.000), preguntó el proveedor al final y con «sí» creó el pedido #1 por
 $49.328 con los renglones exactos. US$ 0,001 por pregunta.
 
+## 4-dic (noche): con gente alrededor, solo si le dicen «VECI»
+
+Kevin, probando en producción (v3.5): «cuando estoy con mucha gente, toma la voz de la gente y
+la interrumpe… necesitamos una palabra para activar cada vez que uno quiere hablar con ella».
+
+**Medido antes de cambiar nada** (`scratchpad/veci2/gente.wav`: un mostrador simulado con TTS;
+el dueño le habla a VECI y tres clientes conversan alrededor, más bajo):
+
+| | Modo normal (v3.5) | Solo si le dicen «VECI» |
+|---|---|---|
+| Cliente: «¿a cuánto está el pan?» | VECI se lo contestó | Ignorado |
+| «VECI, ¿cuánto vendí hoy?» | Nunca dio la cifra | $299.300 |
+| Clientes hablando mientras VECI contesta | La cortaron 3 veces | Siguió hablando |
+| «VECI, ¿quién me debe…?» | Sin respuesta | Completa |
+| Cliente: «hasta luego, gracias» | VECI colgó | Ignorado |
+| «VECI, para» | — | Se calla al tiro, sin contestar |
+| Costo de la llamada | US$ 0,030 por minuto | US$ 0,021 por minuto |
+
+Cómo funciona (`src/lib/veciTurnos.js`, `veciEscucha.js`, `veciMotor.js`):
+
+- La sesión ya no contesta sola. Cada pedazo que se oye llega transcrito y el motor decide: si la
+  nombraron, se calla (si hablaba) y contesta lo dicho **sin el nombre**; si no, el pedazo se
+  borra de la conversación (no se paga como contexto) y en la pantalla se ve «No era para VECI: …».
+- Decir solo «VECI» suena un «tin», dice «Te escucho, dime» y lo siguiente (8 s) va sin el nombre.
+  «VECI, para» / «espérate» / «cállate»: se calla sin contestar.
+- **Los pedazos los corta el navegador**, por volumen contra el ruido de fondo. Con la detección
+  de OpenAI (`server_vad`, aun con `interrupt_response: false`) cualquier voz que empezaba a sonar
+  le vaciaba el audio a VECI: en WebRTC el servidor lo hace igual (medido; también lo reporta la
+  comunidad de OpenAI). Si el navegador no puede analizar el audio, queda la de OpenAI, que ya no
+  la hace contestar pero sí puede cortarle el audio.
+- La transcripción escribió el nombre como «Pessi», «Desci», «pecesí», «Becy», «Bessie»:
+  `despertarVeci.js` los reconoce (en la primera palabra también con p o d; siempre terminado en
+  i) sin tomar «¿qué decí?», «Pepsi», «decía» ni «pesé». Una pista de vocabulario en la
+  transcripción ayudaba con el nombre pero inventó la frase del ejemplo con un cliente que pedía
+  bolsas: se sacó.
+- Un «sí» de otra persona ya no confirma nada: hay que decir «Sí, VECI» (o tocar el botón).
+- Interruptor «Solo cuando le digo «VECI»» en la llamada, prendido por defecto y guardado en el
+  equipo; se puede cambiar en plena llamada. Apagado = exactamente lo de antes (probado).
+
+Pruebas: `test-veci.mjs` 145 de 145 (25 nuevas). Llamada real (Realtime + luna, base local) con
+el mostrador simulado, con la llamada normal y con manos libres.
+Rollback: apagar el interruptor (vuelve lo de v3.5) o revertir el commit.
+
+## 4-dic (noche): VECI como pestaña propia y botón en la barra de arriba
+
+Kevin: «que quede fuera de Reportes, como una pestaña… y un botón arriba que se vea en cualquier
+menú: uno lo presiona, hace sus preguntas, el asistente responde, y la conversación se va
+guardando en VECI».
+
+- **Menú:** «VECI · Asistente» sale de Reportes y queda como pestaña propia, debajo de Dashboard.
+- **Botón en la barra de arriba** (`MainLayout.jsx`, ícono de onda de voz), en cualquier pantalla.
+  Al tocarlo abre VECI en un panel y empieza a hablar: a la derecha y bajo la barra en el
+  computador (se sigue trabajando al lado), a pantalla completa en el teléfono. Es la misma
+  pantalla de la pestaña (`Asistente.jsx` con `enPanel`), así que lo hablado queda en la misma
+  conversación: al entrar a la pestaña está ahí, y se guarda en la base como siempre.
+- **Minimizar:** con la llamada en curso, la flecha del panel lo esconde y la llamada sigue. El
+  botón de la barra queda con un punto que late (verde escuchando, celeste hablando); tocarlo
+  vuelve a abrir el panel. En el computador aparece además un botón rojo para colgar sin abrirlo.
+  En el teléfono no: la barra no da para otro botón (se midió: con él, el selector de empresa
+  tapaba el menú), y abajo no se puso nada flotante porque taparía el botón de cobrar del POS.
+- Sin la App de IA el botón no aparece (la pestaña del menú muestra cómo activarla). Manos libres
+  sigue siendo de la pestaña. En la pestaña VECI, el botón llama ahí mismo; si había un panel
+  abierto se cierra, para que no haya dos VECI guardando la misma conversación.
+- Para que todo entre en la barra del teléfono: un poco menos de espacio entre íconos, el nombre
+  de la empresa un poco más corto (80 px) y, bajo 380 px, sin el ícono de la pantalla actual.
+  Medido a 360, 390 y 412 px: nada se monta.
+
+Probado con la app entera (barra y menú reales) en Chrome, llamada real, a 1280, 390 y 360 px:
+botón → panel → «VECI, ¿cuánto vendí hoy?» → $299.300 → minimizar → «chao VECI» cuelga solo →
+pestaña VECI con la conversación completa, guardada en la base.
+
+## 4-dic (noche): pitido de «lista», la pantalla abierta y manos libres en todas partes
+
+Kevin: «al darle a hablar no sé si me escucha… que VECI reconozca la pantalla en que estoy
+trabajando para ayudarme con dudas de configuraciones… ¿y puede escucharme sin darle clic, si
+digo "hola VECI, ayúdame"? ¿Eso cuesta más?».
+
+- **Pitido de lista:** al conectarse la llamada suenan dos notas que suben (lo hace el
+  navegador, gratis). Distinto del «tin» de cuando la nombran.
+- **La pantalla abierta:** el panel le manda a VECI con cada pregunta la ruta, el camino en el
+  menú («Configuración › Medios de Pago») y el texto que se ve (hasta 6.000 letras). Lo escrito en
+  los campos no viaja (`innerText` no lo trae: probado), y en el servidor las cadenas que parecen
+  claves o tokens (32+ caracteres seguidos) se cambian por «[oculto]». Va como mensaje de sistema
+  justo antes de la pregunta (lo de antes sigue en caché). Solo desde el panel: en la pestaña VECI
+  no hay otra pantalla. Costo: hasta ~1.500 tokens de entrada más por pregunta, ~US$ 0,0003.
+- **Manos libres en cualquier pantalla:** se prende en la pestaña VECI (como antes) y ahora la
+  barra de arriba escucha el nombre en todas las demás; al oírlo abre el panel y la llamada con lo
+  que se dijo («hola VECI, ¿qué significa la propina sugerida de esta pantalla?»). Se pausa con
+  una llamada en curso, dictando, sin internet o con la app en segundo plano. El botón de la
+  barra muestra un aro verde mientras escucha.
+  - **Escuchar no cuesta:** lo hace el reconocimiento del navegador (en Chrome, el servicio de
+    Google). Se paga solo la llamada después de oír el nombre.
+  - **Dónde anda:** Chrome o Edge en el computador y Chrome en Android (PWA). En el **APK no**: el
+    WebView de Android no trae ese reconocimiento. Hacerlo en el APK pide un detector de palabra
+    nativo (Picovoice Porcupine o similar, con licencia comercial) o el reconocedor de Android,
+    que no está hecho para escuchar todo el día (suena cada vez que reinicia y gasta batería).
+  - En Chrome del teléfono el reconocimiento se corta y reinicia seguido; en el computador anda
+    mejor.
+
+Probado con la app entera y una llamada real: en Configuración › Medios de Pago, con manos libres
+prendido, «Hola VECI, ¿qué significa la propina sugerida que me aparece en esta pantalla?» abrió
+la llamada sola; VECI lo explicó con el texto de la pantalla; «chao VECI» colgó y volvió a
+escuchar el nombre. `test-veci.mjs`: 6 pruebas nuevas de la pantalla.
+
 ## Pendiente
 
 1. **Saldo de OpenAI:** se acabó el 3-dic en la tarde (`credit_balance_exhausted`); Kevin cargó
