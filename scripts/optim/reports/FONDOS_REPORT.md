@@ -190,8 +190,7 @@ Revisado pantalla por pantalla:
 | Compra al contado | no tocaba Fondos | **Sale de** (el total) |
 | Abono inicial de una compra a crédito | no tocaba Fondos y la factura seguía mostrando el total como deuda | **Sale de** y ya cuenta como pagado |
 | Adelanto de sueldo | no tocaba Fondos | **Sale de** |
-| Retiro de caja (lo guardo, lo deposito) | la plata salía del cajón y no volvía a Fondos | **¿A dónde va la plata?** |
-| Ingreso a caja (sencillo) | se contaba dos veces | **¿De dónde viene la plata?** |
+| Retiro e ingreso de caja | — | **No se tocan:** la caja es aparte (ver más abajo) |
 | Abono de cliente por transferencia o tarjeta | quedaba en «sin cuenta» / «sin datáfono» | se elige la cuenta o el datáfono, como en el cobro del POS |
 | Cobro del repartidor con transferencia o tarjeta (venta a crédito, encargo) | no aparecía en ninguna parte | aparece en «Para revisar» |
 
@@ -227,11 +226,11 @@ La salida queda **ligada** (`finance_fund_movements.subtype` + `detail`):
 
 - `purchase` → `{ compra: id }`: si se borra la compra, deja de descontarse;
 - `advance` → `{ adelanto: id }`: igual con el adelanto;
-- `from_register` / `to_register` → `{ caja: id }`: retiro e ingreso de caja.
+- `from_register` / `to_register` → `{ caja: id }`: retiro e ingreso de caja. Solo
+  los dejó la 3.7; desde la 3.8 la caja ya no crea movimientos en Fondos.
 
 En Fondos se leen así: «Pago factura #4521 · Ñuble», «Abono inicial factura #F-100
-· Ñuble», «Compra factura #F-101 · Ñuble», «Adelanto de sueldo · Ana Pérez»,
-«Retiro de caja · Kevin · Depósito». Se pueden quitar de Fondos (por si se eligió
+· Ñuble», «Compra factura #F-101 · Ñuble», «Adelanto de sueldo · Ana Pérez». Se pueden quitar de Fondos (por si se eligió
 mal la cuenta). La factura o el adelanto no cambian, y la confirmación lo dice.
 
 **No hizo falta migración:** todo usa columnas de la 0045.
@@ -255,8 +254,8 @@ pago».
   y no se puede elegir. Si se elige primero y después se sube el monto, sale el aviso
   en rojo y el botón no deja guardar.
 - **El servidor lo revisa otra vez al guardar** (dos personas pagando a la vez, una
-  pantalla abierta hace rato): factura, compra, abono inicial, adelanto, ingreso a la
-  caja desde una cuenta, gasto y «Pagar». Y «de mi caja» no saca más de lo que hay en
+  pantalla abierta hace rato): factura, compra, abono inicial, adelanto, gasto y
+  «Pagar». Y «de mi caja» no saca más de lo que hay en
   la caja (apertura + ventas en efectivo + ingresos − retiros).
 - Una cuenta automática que todavía **no se cuadra** no se revisa: su saldo no se sabe.
 - Al editar un gasto que ya había salido de la misma cuenta, se revisa solo lo que
@@ -264,11 +263,26 @@ pago».
   esté corta.
 - **Una cajera no ve los saldos** (solo quien puede ver los fondos), y el error del
   servidor no dice cuánto tiene la cuenta.
-- El retiro y el ingreso de la caja siguen ofreciendo todas las cuentas: un retiro se
-  puede guardar en efectivo o depositar en el banco, y un ingreso puede venir de un
-  giro.
 - Compras muestra «Sale de» también al contado, con cualquier medio y desde que se
   abre la pantalla.
+
+### La caja es aparte (Kevin, 8-dic-2026, después de subir la 3.7)
+
+«La caja trabaja normal: si hay un retiro de dinero, es obvio que solo sacó de su
+caja, y fue en efectivo; ellos no manejan más dinero que el de su caja. Cuando
+cierran, ese dinero se va a Fondos.»
+
+- **Ingreso y Retiro de la caja ya no preguntan por una cuenta.** La pantalla
+  (`CashStatusWidget.jsx`) y `addCashMovement` vuelven a ser los de la 3.6.
+- **El servidor ignora la cuenta** si la manda la app 3.7: el movimiento se anota
+  en la caja y Fondos no se entera.
+- **Cuadra igual:** lo que sale a medio turno ya no está al cerrar, y el cierre
+  (`final_amount`) es lo único que devuelve efectivo a Fondos.
+- **Lo que sí sigue:** «De mi caja abierta» al pagar una factura, una compra o un
+  adelanto. Es la caja pagando en efectivo: queda como retiro de la caja y Fondos
+  no se toca.
+- Si alguien alcanzó a ligar un retiro o ingreso a una cuenta con la 3.7, se ve en
+  Fondos como «Desde la caja» o «A la caja» y se puede quitar desde ahí.
 
 ## Archivos
 
@@ -281,7 +295,7 @@ pago».
   - `purchaseCreate` con `saleDe` y `amount_paid` = abono inicial;
   - `purchaseDelete` limpia lo ligado.
 - `api/_lib/personalActions.js`: `advanceCreate` / `advanceDelete`.
-- `api/_lib/registerActions.js`: `cashMovementAdd` con `fondoId`.
+- `api/_lib/registerActions.js`: `cashMovementAdd` como en la 3.6 (ignora `fondoId`).
 - `api/data/actions.js`: `clientRegisterPayment` con `detalle` (`bankAccountId` o
   `terminalId`). El texto «Banco - Titular» lo arma el servidor desde la ficha.
 - `api/_lib/financeActions.js`: `finance.fundsOptions`:
@@ -301,7 +315,6 @@ pago».
     en el celular, se desplaza;
   - Compras, en el celular y en el computador;
   - Nuevo adelanto;
-  - Ingreso / Retiro de la caja (`CashStatusWidget.jsx`);
   - Realizar abono (`ClientPaymentModal.jsx`): en el celular ahora baja hasta
     «Confirmar Abono»;
   - Fondos: textos y confirmaciones.
@@ -334,7 +347,7 @@ pago».
 
 ## Pruebas
 
-**`test-fondos-fase2.mjs`: 71 de 71.** Corren contra la base local, con las funciones
+**`test-fondos-fase2.mjs`: 69 de 69.** Corren contra la base local, con las funciones
 reales del servidor:
 
 - factura vencida: abono desde una cuenta y el resto desde el efectivo;
@@ -345,7 +358,7 @@ reales del servidor:
   nada a medias;
 - «de mi caja» con caja abierta: retiro de la caja con el motivo de la factura;
 - adelanto, y borrarlo;
-- retiro e ingreso de caja ligados a una cuenta, y sin cuenta como siempre;
+- retiro e ingreso de caja: solo la caja, aunque la app 3.7 mande una cuenta;
 - abono por transferencia a Hilda y con tarjeta en TU; cuenta de otra empresa
   rechazada; efectivo a la caja abierta;
 - lo cobrado por el repartidor en «Para revisar»;
@@ -355,7 +368,7 @@ reales del servidor:
 - un banco agregado después de cuadrar se puede elegir de inmediato;
 - saldos: cada cuenta trae el suyo; la cajera, ninguno;
 - no alcanza: compra al contado, abono inicial, abono y pago total de factura,
-  adelanto, ingreso a la caja, «de mi caja» con menos de lo que hay, gasto nuevo,
+  adelanto, «de mi caja» con menos de lo que hay, gasto nuevo,
   gasto que sube y «Pagar» un pendiente. Todos rechazados sin dejar nada a medias;
   editar la nota de un gasto con la cuenta corta, permitido.
 
@@ -379,7 +392,6 @@ local:
 - **Abono a Hilda y con tarjeta en Compraquí:** sin cuenta o sin datáfono, el botón
   espera. Si no hay caja abierta, sale un aviso al elegir efectivo.
 - **Adelanto desde el efectivo.**
-- **Retiro de caja depositado en Kevin.**
 - **Compra al contado desde Hilda.**
 - **Fondos:** el detalle se lee bien.
 - **Según el medio y el saldo (8-dic):**
@@ -387,7 +399,6 @@ local:
     alcanza para $97.840); con transferencia o cheque, Hilda ($0, no alcanza) y Kevin.
     Al pasar de transferencia a efectivo con Kevin elegido, se vuelve a elegir.
   - Compras: igual, y «Sale de» al contado aunque no haya productos.
-  - Ingreso a la caja de $5.000: Hilda sale «no alcanza».
   - «Pagar» una cuenta: Efectivo muestra solo el efectivo; Transferencia, los bancos.
     Con un monto mayor que el saldo, aviso en rojo y el botón no deja pagar.
 

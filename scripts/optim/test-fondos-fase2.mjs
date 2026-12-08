@@ -6,7 +6,8 @@
 //   de una compra a crédito: «Sale de» una cuenta de Fondos, de mi caja, o fuera.
 // - El abono inicial ya cuenta como pagado en la factura.
 // - Adelanto de sueldo desde una cuenta; borrarlo lo saca de Fondos.
-// - Retiro de caja a una cuenta (lo guardo, lo deposito) e ingreso desde una.
+// - La caja es aparte (Kevin, 8-dic): sus retiros e ingresos no tocan Fondos,
+//   aunque la app 3.7 mande una cuenta.
 // - Abono de cliente por transferencia o tarjeta: a qué cuenta o datáfono llegó.
 // - Lo cobrado por el repartidor con tarjeta o transferencia aparece en «Para revisar».
 // - No se paga con más de lo que hay: ni desde una cuenta, ni desde la caja, ni un
@@ -200,22 +201,20 @@ try {
     check('adelanto desde Hilda (tiene 0): no alcanza, no se guarda', !r.success && /no tiene saldo suficiente/.test(r.error)
         && Number((await fila("SELECT COUNT(*) n FROM salary_advances WHERE company_id = 'acme'")).n) === nAdelantos, r.error);
 
-    // ── La caja: retiro a la cuenta de Kevin, ingreso desde el efectivo ──
-    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'OUT', amount: 40000, reason: 'Depósito', fondoId: KEV });
-    check('retiro de caja depositado en la cuenta de Kevin', r.success, r.error);
-    m = await fila("SELECT fund_id, kind, subtype, amount, description FROM finance_fund_movements WHERE subtype = 'from_register' ORDER BY id DESC LIMIT 1");
-    check('…entra 40.000 a esa cuenta, «Retiro de caja · Kevin · Depósito»', m && Number(m.fund_id) === KEV && m.kind === 'deposit' && Number(m.amount) === 40000 && m.description === 'Retiro de caja · Kevin · Depósito', JSON.stringify(m));
-    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'IN', amount: 5000, reason: 'Sencillo', fondoId: EF });
-    m = await fila("SELECT fund_id, kind, amount FROM finance_fund_movements WHERE subtype = 'to_register' ORDER BY id DESC LIMIT 1");
-    check('ingreso a la caja desde el efectivo de fondos: sale de ahí', r.success && m && Number(m.fund_id) === EF && m.kind === 'withdrawal' && Number(m.amount) === 5000, JSON.stringify(m));
-    const movCaja = Number((await fila("SELECT COUNT(*) n FROM cash_movements WHERE register_id = 50")).n);
-    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'IN', amount: 5000, reason: 'Sencillo', fondoId: HIL });
-    check('ingreso a la caja desde Hilda (tiene 0): no alcanza y la caja no anota nada', !r.success && /no tiene saldo suficiente/.test(r.error)
-        && Number((await fila("SELECT COUNT(*) n FROM cash_movements WHERE register_id = 50")).n) === movCaja, r.error);
-    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'OUT', amount: 1000, reason: 'x', fondoId: TU });
-    check('a un datáfono no: y la caja no anota nada', !r.success && Number((await fila("SELECT COUNT(*) n FROM cash_movements WHERE register_id = 50")).n) === movCaja);
+    // ── La caja es aparte de Fondos (Kevin, 8-dic-2026) ──
+    // «La caja maneja su caja chica hasta terminar el turno»: un retiro sale de la
+    // caja y un ingreso entra a ella, en efectivo. Lo que queda vuelve a Fondos al
+    // cerrar. La app 3.7 todavía puede mandar una cuenta: se ignora.
+    const movFondos = async () => Number((await fila("SELECT COUNT(*) n FROM finance_fund_movements WHERE company_id = 'acme'")).n);
+    const movCaja = async () => Number((await fila("SELECT COUNT(*) n FROM cash_movements WHERE register_id = 50")).n);
+    const antesF = await movFondos(); const antesC = await movCaja();
     r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'OUT', amount: 2000, reason: 'Pan' });
-    check('sin cuenta: como siempre (solo la caja)', r.success && Number((await fila("SELECT COUNT(*) n FROM cash_movements WHERE register_id = 50")).n) === movCaja + 1);
+    check('retiro de caja: solo la caja, como siempre', r.success && await movCaja() === antesC + 1 && await movFondos() === antesF);
+    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'OUT', amount: 40000, reason: 'Depósito', fondoId: KEV });
+    check('retiro con una cuenta (app 3.7): se anota en la caja y Fondos no se entera', r.success && await movCaja() === antesC + 2 && await movFondos() === antesF, r.error);
+    r = await R.cashMovementAdd(db, 'acme', S, { registerId: 50, type: 'IN', amount: 5000, reason: 'Sencillo', fondoId: HIL });
+    check('ingreso con una cuenta sin saldo (app 3.7): entra a la caja, nada sale de Fondos', r.success && await movCaja() === antesC + 3 && await movFondos() === antesF, r.error);
+    check('…y no quedan movimientos «de la caja» en Fondos', !(await fila("SELECT 1 FROM finance_fund_movements WHERE subtype IN ('from_register', 'to_register')")));
 
     // ── Abono de cliente por transferencia y con tarjeta ──
     await q("INSERT INTO clients (id, name, company_id, credit_enabled) VALUES (5, 'Don José', 'acme', 1)");
@@ -248,10 +247,10 @@ try {
     // ── El mes en Fondos ──
     const e = await F.fundsStatement(db, 'acme', S, { month: mes });
     const cta = (fid) => e.cuentas.find((x) => x.id === fid);
-    // Efectivo: 500.000 − 19.000 (abono inicial) − 70.000 (resto factura) − 20.000 (apertura) − 15.000 (adelanto) − 5.000 (sencillo a la caja)
-    check('Efectivo: 500.000 − 19.000 − 70.000 − 20.000 − 15.000 − 5.000 = 371.000', cta(EF)?.quedo === 371000, JSON.stringify(cta(EF)));
-    // Kevin: 300.000 − 30.000 (abono factura) − 9.000 (pantalla vieja) + 40.000 (retiro de caja); la compra borrada ya no resta
-    check('Kevin: 300.000 − 30.000 − 9.000 + 40.000 = 301.000 (la compra borrada ya no resta)', cta(KEV)?.quedo === 301000, JSON.stringify(cta(KEV)));
+    // Efectivo: 500.000 − 19.000 (abono inicial) − 70.000 (resto factura) − 20.000 (apertura) − 15.000 (adelanto)
+    check('Efectivo: 500.000 − 19.000 − 70.000 − 20.000 − 15.000 = 376.000 (la caja no toca Fondos)', cta(EF)?.quedo === 376000, JSON.stringify(cta(EF)));
+    // Kevin: 300.000 − 30.000 (abono factura) − 9.000 (pantalla vieja); la compra borrada ya no resta
+    check('Kevin: 300.000 − 30.000 − 9.000 = 261.000 (la compra borrada ya no resta)', cta(KEV)?.quedo === 261000, JSON.stringify(cta(KEV)));
     // Hilda: nada pudo salir (no tenía) + 12.000 (abono de Don José)
     check('Hilda: 0 + 12.000 = 12.000 (lo que no alcanzó no salió)', cta(HIL)?.quedo === 12000, JSON.stringify(cta(HIL)));
     check('Datáfono TU: el abono con tarjeta queda por cobrar (8.000)', cta(TU)?.quedo === 8000, JSON.stringify(cta(TU)));
@@ -266,7 +265,7 @@ try {
     c = await fila('SELECT status FROM purchases WHERE id = ?', [credito]);
     check('quitarlo de Fondos no des-paga la factura', r.success && c.status === 'paid');
     const e2 = await F.fundsStatement(db, 'acme', S, { month: mes });
-    check('…y el efectivo vuelve a 441.000', e2.cuentas.find((x) => x.id === EF)?.quedo === 441000, JSON.stringify(e2.cuentas.find((x) => x.id === EF)));
+    check('…y el efectivo vuelve a 446.000 (376.000 + 70.000)', e2.cuentas.find((x) => x.id === EF)?.quedo === 446000, JSON.stringify(e2.cuentas.find((x) => x.id === EF)));
 
     // ── Gastos y «Pagar» (Fase 1): tampoco dejan una cuenta en rojo ──
     // Hilda tiene 12.000.
