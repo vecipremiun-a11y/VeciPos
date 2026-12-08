@@ -173,15 +173,245 @@ número: `bankAccountId` y `accountId`.
 - efectivo: sin número;
 - la consola quedó limpia.
 
-## Pendiente
+# Fase 2: cada pago sale de una cuenta (7-dic-2026)
 
-- **Fase 2:**
-  - de dónde salió el pago de una factura de proveedor (`invoicePayFull` /
-    `invoicePayPartial` no guardan fondo) y las compras al contado;
-  - integrar el depósito con la pantalla de Conciliación.
+Kevin ya empezó a cuadrar y fue a pagar una factura vencida de Ñuble ($97.840)
+con plata de Fondos: «no veo cómo hacer que se descuente». Después pidió
+terminar la fase: «las compras igual tienen que tener pagos desde fondo; revisa
+bien dónde se necesita para que cada movimiento del negocio cuadre».
+
+## Dónde se movía plata sin que Fondos lo supiera
+
+Revisado pantalla por pantalla:
+
+| Movimiento | Antes | Ahora |
+|---|---|---|
+| Pagar una factura de proveedor (total, de varias o abono) | no tocaba Fondos | **Sale de** |
+| Compra al contado | no tocaba Fondos | **Sale de** (el total) |
+| Abono inicial de una compra a crédito | no tocaba Fondos y la factura seguía mostrando el total como deuda | **Sale de** y ya cuenta como pagado |
+| Adelanto de sueldo | no tocaba Fondos | **Sale de** |
+| Retiro de caja (lo guardo, lo deposito) | la plata salía del cajón y no volvía a Fondos | **¿A dónde va la plata?** |
+| Ingreso a caja (sencillo) | se contaba dos veces | **¿De dónde viene la plata?** |
+| Abono de cliente por transferencia o tarjeta | quedaba en «sin cuenta» / «sin datáfono» | se elige la cuenta o el datáfono, como en el cobro del POS |
+| Cobro del repartidor con transferencia o tarjeta (venta a crédito, encargo) | no aparecía en ninguna parte | aparece en «Para revisar» |
+
+Lo que ya cuadraba y no se tocó:
+
+- **Cobros en efectivo (abonos, encargos, rendición del repartidor):** entran a la
+  caja abierta y vuelven a Fondos con lo que se cuenta al cerrar. Es lo que dijo
+  Kevin: no hace falta mandarlos directo a Fondos.
+- **Devoluciones:** salen de la caja como retiro (eso ya existía).
+- **Gastos y cuentas mensuales:** ya tenían «Sale de» (Fase 1).
+- **Sueldos:** no hay pantalla de pago de liquidación en uso (la acción existe, ninguna
+  pantalla la llama): se pagan desde Cuentas mensuales o Gastos, que ya tienen «Sale de».
+
+## «Sale de»
+
+Las opciones son:
+
+- **Efectivo de fondos**, cada cuenta de transferencias y los fondos a mano (caja
+  chica…). Un datáfono no: su plata llega con el depósito.
+- **De mi caja abierta**, si quien paga tiene una: queda como retiro de esa caja,
+  con el motivo de la factura, y el cierre no sale corto. Fondos no se toca, porque el
+  efectivo entra a Fondos por lo que se cuenta al cerrar.
+- **Fuera de los fondos:** como antes.
+
+Si la empresa ya cuadró, **hay que elegir** (el botón espera). Si tiene fondos pero no
+ha cuadrado, queda «Fuera de los fondos». Si no usa fondos, el campo no aparece.
+
+El pago y su salida van en el **mismo batch**: quedan los dos o ninguno. Una cuenta
+que no sirve (desactivada, un datáfono, de otra empresa) se rechaza **antes** de
+guardar la compra o el adelanto.
+
+La salida queda **ligada** (`finance_fund_movements.subtype` + `detail`):
+
+- `purchase` → `{ compra: id }`: si se borra la compra, deja de descontarse;
+- `advance` → `{ adelanto: id }`: igual con el adelanto;
+- `from_register` / `to_register` → `{ caja: id }`: retiro e ingreso de caja.
+
+En Fondos se leen así: «Pago factura #4521 · Ñuble», «Abono inicial factura #F-100
+· Ñuble», «Compra factura #F-101 · Ñuble», «Adelanto de sueldo · Ana Pérez»,
+«Retiro de caja · Kevin · Depósito». Se pueden quitar de Fondos (por si se eligió
+mal la cuenta). La factura o el adelanto no cambian, y la confirmación lo dice.
+
+**No hizo falta migración:** todo usa columnas de la 0045.
+
+### Según el medio de pago, y sin pagar con más de lo que hay (Kevin, 8-dic-2026)
+
+«Si pongo pago en efectivo, ¿cómo es posible que me deje seleccionar cuentas
+bancarias?» y «si una cuenta no tiene fondos suficientes, no debería dejar hacer el
+pago».
+
+| Medio | Se ofrece |
+|---|---|
+| Efectivo | Efectivo de fondos, de mi caja abierta, fuera |
+| Transferencia, tarjeta, débito, crédito, cheque | Las cuentas de banco, fuera |
+| Sin medio (adelanto, abono de compra a crédito) u otro que no se reconoce | Todo |
+
+- Un **fondo a mano** (caja chica, capital…) se ofrece con cualquier medio: no se sabe
+  si es efectivo o banco.
+- Al cambiar el medio, si lo elegido ya no corresponde, se vuelve a elegir.
+- Cada opción muestra **su saldo**. La que no alcanza para el monto dice «no alcanza»
+  y no se puede elegir. Si se elige primero y después se sube el monto, sale el aviso
+  en rojo y el botón no deja guardar.
+- **El servidor lo revisa otra vez al guardar** (dos personas pagando a la vez, una
+  pantalla abierta hace rato): factura, compra, abono inicial, adelanto, ingreso a la
+  caja desde una cuenta, gasto y «Pagar». Y «de mi caja» no saca más de lo que hay en
+  la caja (apertura + ventas en efectivo + ingresos − retiros).
+- Una cuenta automática que todavía **no se cuadra** no se revisa: su saldo no se sabe.
+- Al editar un gasto que ya había salido de la misma cuenta, se revisa solo lo que
+  sale de más: corregir la nota de un gasto viejo no se bloquea porque hoy la cuenta
+  esté corta.
+- **Una cajera no ve los saldos** (solo quien puede ver los fondos), y el error del
+  servidor no dice cuánto tiene la cuenta.
+- El retiro y el ingreso de la caja siguen ofreciendo todas las cuentas: un retiro se
+  puede guardar en efectivo o depositar en el banco, y un ingreso puede venir de un
+  giro.
+- Compras muestra «Sale de» también al contado, con cualquier medio y desde que se
+  abre la pantalla.
+
+## Archivos
+
+- `api/_lib/saleDeFondos.js` (nuevo):
+  - `prepararSalida` revisa lo elegido;
+  - `consultasDeSalida` devuelve las consultas para el batch del pago;
+  - `borrarSalidasLigadas`.
+- `api/_lib/purchaseActions.js`:
+  - `invoicePayFull` / `invoicePayPartial` con `saleDe` (y `amount`);
+  - `purchaseCreate` con `saleDe` y `amount_paid` = abono inicial;
+  - `purchaseDelete` limpia lo ligado.
+- `api/_lib/personalActions.js`: `advanceCreate` / `advanceDelete`.
+- `api/_lib/registerActions.js`: `cashMovementAdd` con `fondoId`.
+- `api/data/actions.js`: `clientRegisterPayment` con `detalle` (`bankAccountId` o
+  `terminalId`). El texto «Banco - Titular» lo arma el servidor desde la ficha.
+- `api/_lib/financeActions.js`: `finance.fundsOptions`:
+  - los nombres para cualquiera de la empresa; los saldos (y lo que hay en mi caja)
+    solo para quien puede ver los fondos;
+  - si ya cuadró, crea la cuenta de un banco agregado después;
+  - `expenseSave` / `expensePay` revisan el saldo de la cuenta.
+- `api/_lib/fondosCuentas.js`: lo cobrado por el repartidor va a los avisos, y
+  textos de los tipos nuevos. `saldosAhora`, `saldoDeCuenta`, `faltaSaldo` y
+  `NOMBRE_CUENTA_SQL`.
+- `api/_lib/registerActions.js`: `efectivoEnCaja` (lo que hay en una caja abierta).
+- `src/pages/Administration.jsx`: «Pagar» y Registrar gasto filtran por medio y
+  frenan la cuenta que no alcanza.
+- Pantallas:
+  - `src/components/finance/SaleDe.jsx` + `src/lib/saleDe.js`;
+  - Facturas (`Invoices.jsx`), donde además el modal ahora mira la respuesta y,
+    en el celular, se desplaza;
+  - Compras, en el celular y en el computador;
+  - Nuevo adelanto;
+  - Ingreso / Retiro de la caja (`CashStatusWidget.jsx`);
+  - Realizar abono (`ClientPaymentModal.jsx`): en el celular ahora baja hasta
+    «Confirmar Abono»;
+  - Fondos: textos y confirmaciones.
+
+## Medido
+
+- **«Sale de» al abrir** (`fundsOptions`, con la empresa cuadrada y 2.000
+  movimientos): 1,6 ms de mediana y 2,2 ms la primera vez.
+- **Con saldos** (8-dic), base local con una semana de ventas (7.000, de ellas 2.100
+  con tarjeta o transferencia) y 300 movimientos:
+
+  | | Consultas | Filas devueltas | Mediana |
+  |---|---|---|---|
+  | `fundsOptions` con saldos (dueño) | 18 | 2.436 | 54 ms |
+  | `fundsOptions` sin saldos (cajera, como antes) | 8 | 8 | 4 ms |
+  | Abrir la pestaña Fondos | 11 | 2.427 | 46 ms |
+
+  Abrir «Sale de» con saldos cuesta lo mismo que abrir la pestaña Fondos: lee las
+  ventas con tarjeta y transferencia desde la última cuadratura. Al guardar un pago
+  desde una cuenta se lee otra vez.
+- **Fondos del mes:** la misma base de 30.303 ventas que en la Fase 1.
+
+  | | Antes | Después |
+  |---|---|---|
+  | Noviembre, en frío | 196 ms | 93 ms |
+  | Diciembre | 69 ms | 59 ms |
+
+  Es lo mismo: varía entre corridas. La consulta nueva de envíos es de un mes y de
+  una sola empresa.
+
+## Pruebas
+
+**`test-fondos-fase2.mjs`: 71 de 71.** Corren contra la base local, con las funciones
+reales del servidor:
+
+- factura vencida: abono desde una cuenta y el resto desde el efectivo;
+- volver a pagarla no saca plata otra vez;
+- abono inicial pagado y descontado;
+- al contado; «fuera»; sin elegir (la IA, pantallas viejas) como antes;
+- datáfono, cuenta de otra empresa o «de mi caja» sin caja: rechazados, sin dejar
+  nada a medias;
+- «de mi caja» con caja abierta: retiro de la caja con el motivo de la factura;
+- adelanto, y borrarlo;
+- retiro e ingreso de caja ligados a una cuenta, y sin cuenta como siempre;
+- abono por transferencia a Hilda y con tarjeta en TU; cuenta de otra empresa
+  rechazada; efectivo a la caja abierta;
+- lo cobrado por el repartidor en «Para revisar»;
+- borrar la compra;
+- los saldos del mes calzan con la suma a mano;
+- quitar de Fondos un pago no des-paga la factura;
+- un banco agregado después de cuadrar se puede elegir de inmediato;
+- saldos: cada cuenta trae el suyo; la cajera, ninguno;
+- no alcanza: compra al contado, abono inicial, abono y pago total de factura,
+  adelanto, ingreso a la caja, «de mi caja» con menos de lo que hay, gasto nuevo,
+  gasto que sube y «Pagar» un pendiente. Todos rechazados sin dejar nada a medias;
+  editar la nota de un gasto con la cuenta corta, permitido.
+
+**Siguen pasando:**
+
+- `test-fondos` (76);
+- `test-compra-stock`;
+- `test-pagar-cuenta`;
+- `test-veci`;
+- los tres `test-asistente-*`;
+- `test-caja-offline`;
+- `test-cierre-autorizado`;
+- `test-impuestos-producto`;
+- `test-caja-precio-libre`.
+
+**En Chrome**, con las pantallas reales a 390 y 1280 px, servidor contra una base
+local:
+
+- **Facturas → Cuentas por Pagar → Pagar Todo** (Ñuble, $97.840): el botón espera la
+  cuenta; desde Kevin, la factura queda pagada y Kevin baja a 202.160.
+- **Abono a Hilda y con tarjeta en Compraquí:** sin cuenta o sin datáfono, el botón
+  espera. Si no hay caja abierta, sale un aviso al elegir efectivo.
+- **Adelanto desde el efectivo.**
+- **Retiro de caja depositado en Kevin.**
+- **Compra al contado desde Hilda.**
+- **Fondos:** el detalle se lee bien.
+- **Según el medio y el saldo (8-dic):**
+  - Facturas: en efectivo, Efectivo de fondos · $480.000 y la caja ($20.000, no
+    alcanza para $97.840); con transferencia o cheque, Hilda ($0, no alcanza) y Kevin.
+    Al pasar de transferencia a efectivo con Kevin elegido, se vuelve a elegir.
+  - Compras: igual, y «Sale de» al contado aunque no haya productos.
+  - Ingreso a la caja de $5.000: Hilda sale «no alcanza».
+  - «Pagar» una cuenta: Efectivo muestra solo el efectivo; Transferencia, los bancos.
+    Con un monto mayor que el saldo, aviso en rojo y el botón no deja pagar.
+
+La consola quedó limpia.
+
+## Lo que queda
+
+- **Compras a crédito con abono inicial anteriores a hoy:** se guardaron con lo
+  pagado en 0, así que Facturas las muestra debiendo el total. Hay que ver cuántas son
+  en producción antes de corregirlas.
+- **El método de pago y la observación del modal de Facturas** nunca se guardaron. Es
+  así desde antes y no se tocó.
+- Lo que cobra el repartidor por transferencia no dice a qué cuenta llegó: queda en
+  «Para revisar».
+- El modal de Compras en el celular no tiene «¿Compra a crédito?». Es así desde antes.
 - **Fase 3:** cuadratura diaria con alertas.
+- Integrar el depósito con la pantalla de Conciliación.
 
 ## Rollback
 
-Revertir el commit. La migración es aditiva: las columnas y la tabla quedan sin
-usar, y Fondos vuelve a los fondos a mano.
+- **Fase 1:** revertir el commit. La migración es aditiva: las columnas y la tabla
+  quedan sin usar, y Fondos vuelve a los fondos a mano.
+- **Fase 2:** revertir sus commits.
+  - Los pagos ya hechos quedan como movimientos de Fondos con su texto, y se pueden
+    quitar uno por uno desde Fondos.
+  - Las pantallas vuelven a no preguntar.
+  - No hay migración que deshacer.
