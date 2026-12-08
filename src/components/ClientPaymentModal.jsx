@@ -12,8 +12,12 @@ import { estaSaldada } from '../utils/deuda';
  *   sobre toda la deuda, de la más vieja a la más nueva.
  */
 const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVentas = null }) => {
-    const { currentCurrency } = useStore();
+    const { currentCurrency, bankAccounts, paymentTerminals, cashRegister } = useStore();
     const [paymentMethod, setPaymentMethod] = useState('Efectivo');
+    // A qué cuenta llegó la transferencia / con qué datáfono se pasó la tarjeta
+    // (Fondos, Fase 2): igual que en el cobro del POS, para que todo cuadre.
+    const [cuentaId, setCuentaId] = useState('');
+    const [datafonoId, setDatafonoId] = useState('');
     const [customAmount, setCustomAmount] = useState('');
     const [showAllDistribution, setShowAllDistribution] = useState(false);
     const inputRef = useRef(null);
@@ -21,6 +25,8 @@ const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVen
     useEffect(() => {
         if (isOpen) {
             setPaymentMethod('Efectivo');
+            setCuentaId('');
+            setDatafonoId('');
             setCustomAmount('');
             setShowAllDistribution(false);
             setTimeout(() => inputRef.current?.focus(), 150);
@@ -101,13 +107,24 @@ const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVen
         return [...new Set(amounts)].sort((a, b) => a - b).slice(0, 5);
     }, [totalGlobalDebt]);
 
+    const cuentas = bankAccounts || [];
+    const datafonos = paymentTerminals || [];
+    // Dos cuentas del mismo banco y titular se distinguen por los últimos dígitos.
+    const nombreCuenta = (a) => {
+        const iguales = cuentas.filter(b => b.bank_name === a.bank_name && b.owner_name === a.owner_name).length > 1;
+        const fin = iguales && a.account_number ? ` (…${String(a.account_number).replace(/\D/g, '').slice(-4)})` : '';
+        return `${a.bank_name} - ${a.owner_name}${fin}`;
+    };
+    const faltaCuenta = paymentMethod === 'Transferencia' && cuentas.length > 0 && !cuentaId;
+    const faltaDatafono = paymentMethod === 'Tarjeta' && datafonos.length > 0 && !datafonoId;
+
     if (!isOpen || !client) return null;
 
     // async + return: AsyncButton necesita la promesa para saber cuándo terminó y
     // mantenerse bloqueado mientras tanto. Sin esto, el botón se liberaba al
     // instante y un segundo clic alcanzaba a mandar el abono de nuevo.
     const handleSubmit = async () => {
-        if (effectiveAmount <= 0) return;
+        if (effectiveAmount <= 0 || faltaCuenta || faltaDatafono) return;
         // Build distribution data for the store
         const paymentDistribution = distribution
             .filter(d => d.applied > 0)
@@ -117,7 +134,9 @@ const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVen
                 fullyPaid: d.fullyPaid,
                 newTotalPaid: d.alreadyPaid + d.applied
             }));
-        return await onConfirm(paymentDistribution, effectiveAmount, paymentMethod);
+        const detalle = paymentMethod === 'Transferencia' && cuentaId ? { bankAccountId: Number(cuentaId) }
+            : paymentMethod === 'Tarjeta' && datafonoId ? { terminalId: Number(datafonoId) } : null;
+        return await onConfirm(paymentDistribution, effectiveAmount, paymentMethod, detalle);
     };
 
     const handleAmountChange = (e) => {
@@ -166,9 +185,9 @@ const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVen
                             </button>
                         </div>
 
-                        <div className="flex flex-col md:flex-row h-full overflow-hidden">
+                        <div className="flex flex-col md:flex-row h-full min-h-0 overflow-y-auto md:overflow-hidden">
                             {/* Left: Amount Input + Distribution Preview */}
-                            <div className="flex-1 overflow-y-auto p-5 space-y-5 border-r border-white/10 custom-scrollbar">
+                            <div className="md:flex-1 md:overflow-y-auto p-5 space-y-5 border-r border-white/10 custom-scrollbar">
 
                                 {/* Amount Input */}
                                 <div>
@@ -404,18 +423,58 @@ const ClientPaymentModal = ({ isOpen, onClose, client, sales, onConfirm, soloVen
                                                 </button>
                                             ))}
                                         </div>
+                                        {paymentMethod === 'Transferencia' && cuentas.length > 0 && (
+                                            <label className="block mt-3">
+                                                <span className="text-xs font-bold text-white/40 uppercase tracking-wider mb-2 block">Llegó a la cuenta</span>
+                                                <select
+                                                    data-prueba="abono-cuenta"
+                                                    value={cuentaId}
+                                                    onChange={(e) => setCuentaId(e.target.value)}
+                                                    className="w-full bg-white/5 border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white outline-none focus:border-green-500/60"
+                                                >
+                                                    <option value="" disabled>Selecciona la cuenta</option>
+                                                    {cuentas.map(a => <option key={a.id} value={String(a.id)}>{nombreCuenta(a)}</option>)}
+                                                </select>
+                                            </label>
+                                        )}
+                                        {paymentMethod === 'Tarjeta' && datafonos.length > 0 && (
+                                            <div className="mt-3">
+                                                <span className="text-xs font-bold text-white/40 uppercase tracking-wider mb-2 block">Datáfono</span>
+                                                <div className="grid grid-cols-2 gap-2">
+                                                    {datafonos.map(t => (
+                                                        <button
+                                                            key={t.id}
+                                                            type="button"
+                                                            data-prueba="abono-datafono"
+                                                            onClick={() => setDatafonoId(String(t.id))}
+                                                            className={`px-3 py-2.5 rounded-lg text-xs font-bold transition-colors border truncate ${String(t.id) === datafonoId
+                                                                ? 'bg-green-500/20 text-green-400 border-green-500/50'
+                                                                : 'bg-white/5 text-white/50 border-transparent hover:bg-white/10'}`}
+                                                        >
+                                                            {t.name}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                        {paymentMethod === 'Efectivo' && !cashRegister && (
+                                            <p className="mt-3 text-xs text-amber-300/90 flex items-start gap-1.5">
+                                                <AlertCircle size={13} className="shrink-0 mt-0.5" />
+                                                No tienes una caja abierta: este efectivo no queda en ninguna caja.
+                                            </p>
+                                        )}
                                     </div>
                                 </div>
 
                                 <div className="mt-auto">
                                     <AsyncButton
                                         onClick={handleSubmit}
-                                        disabled={effectiveAmount <= 0}
+                                        disabled={effectiveAmount <= 0 || faltaCuenta || faltaDatafono}
                                         icon={<Check size={24} />}
                                         loadingText="Registrando abono…"
                                         className={`
                                             w-full py-4 rounded-xl font-bold text-lg flex items-center justify-center gap-2 transition-all
-                                            ${effectiveAmount > 0
+                                            ${effectiveAmount > 0 && !faltaCuenta && !faltaDatafono
                                                 ? 'bg-gradient-to-r from-green-500 to-green-600 text-white shadow-[0_0_20px_rgba(34,197,94,0.3)] hover:scale-[1.02] active:scale-[0.98]'
                                                 : 'bg-white/10 text-white/20 cursor-not-allowed'
                                             }

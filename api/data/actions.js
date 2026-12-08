@@ -1430,7 +1430,7 @@ async function clientsDebtSummary(turso, companyId) {
 // FIX vs versión navegador: el abono se estampa con company_id y los UPDATE
 // de ventas filtran por company_id (antes se podía marcar pagada una boleta ajena).
 async function clientRegisterPayment(turso, companyId, session, body) {
-    const { client, amount, distribution, paymentMethod, date } = body;
+    const { client, amount, distribution, paymentMethod, date, detalle = null } = body;
     if (!client?.id || !Array.isArray(distribution) || distribution.length === 0) {
         return { success: false, error: 'Faltan datos del pago' };
     }
@@ -1452,7 +1452,30 @@ async function clientRegisterPayment(turso, companyId, session, body) {
         name: `Abono / Pago de Deuda (${summaryDetail})`,
         price: amount, quantity: 1, unit: 'Und',
     }]);
-    const paymentDetails = JSON.stringify({ amount, change: 0, type: 'debt_payment', distribution });
+    // A qué cuenta llegó la transferencia o con qué datáfono se pasó la tarjeta
+    // (Fondos, Fase 2 — Kevin, 7-dic-2026). Se guarda igual que en el cobro del POS
+    // (bankAccountId + «Banco - Titular», o el nombre del datáfono), así Fondos y
+    // Conciliación lo leen como a cualquier venta. El texto lo arma el servidor
+    // desde la ficha, no lo manda el navegador.
+    const extra = {};
+    if (paymentMethod === 'Transferencia' && detalle?.bankAccountId) {
+        const b = (await turso.execute({
+            sql: 'SELECT id, bank_name, owner_name FROM bank_accounts WHERE id = ? AND company_id = ?',
+            args: [Number(detalle.bankAccountId), companyId],
+        })).rows[0];
+        if (!b) return { success: false, error: 'Esa cuenta bancaria ya no existe. Elige otra.' };
+        extra.bankAccountId = Number(b.id);
+        extra.observations = `${b.bank_name} - ${b.owner_name}`;
+    }
+    if (paymentMethod === 'Tarjeta' && detalle?.terminalId) {
+        const t = (await turso.execute({
+            sql: 'SELECT id, name FROM payment_terminals WHERE id = ? AND company_id = ?',
+            args: [Number(detalle.terminalId), companyId],
+        })).rows[0];
+        if (!t) return { success: false, error: 'Ese datáfono ya no existe. Elige otro.' };
+        extra.terminal = t.name;
+    }
+    const paymentDetails = JSON.stringify({ amount, change: 0, type: 'debt_payment', distribution, ...extra });
 
     // El abono también entra al cajón, así que debe quedar amarrado a la caja abierta
     // del cajero (migración 0012). Sin esto la lectura de caja, que ahora filtra por
@@ -1495,8 +1518,9 @@ async function clientRegisterPayment(turso, companyId, session, body) {
 
     // Recalcular deuda del cliente y devolverla para actualizar la UI
     const debt = await clientSyncDebt(turso, companyId, client.id);
-    return { success: true, debt };
+    return { success: true, debt, sinCaja: paymentRegisterId === null };
 }
 
-// Exportadas para las pruebas del guardado de productos (no cambian el router).
-export { productCreate, productUpdate, productDelete };
+// Exportadas para las pruebas del guardado de productos y del abono con cuenta
+// (test-fondos-fase2.mjs). No cambian el router.
+export { productCreate, productUpdate, productDelete, clientRegisterPayment };

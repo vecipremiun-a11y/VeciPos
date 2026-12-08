@@ -134,8 +134,8 @@ const ClientAccountDetails = ({ client, onBack }) => {
         setIsPaymentModalOpen(true);
     };
 
-    const handlePaymentConfirm = async (distribution, amount, paymentMethod) => {
-        const result = await registerClientPayment(client, amount, distribution, paymentMethod);
+    const handlePaymentConfirm = async (distribution, amount, paymentMethod, detalle = null) => {
+        const result = await registerClientPayment(client, amount, distribution, paymentMethod, detalle);
         if (result.success) {
             setIsPaymentModalOpen(false);
             setSeleccionadas(new Set());

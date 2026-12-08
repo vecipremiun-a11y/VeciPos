@@ -405,6 +405,26 @@ export async function eventosDeVentas(turso, companyId, base, desde, hasta, mes 
         if (p.method === 'Tarjeta') tarjeta(t, monto, p.terminal_id, 'encargo');
         else transferencia(t, monto, p.bank_account_id, null, 'encargo');
     }
+    // Lo que el repartidor cobró con tarjeta o transferencia por una venta a crédito
+    // o un encargo (Fase 2): no genera venta ni abono, así que no se sabe a qué
+    // cuenta llegó. Va a «Para revisar», para que el descuadre tenga explicación.
+    // (Un pedido cobrado al entregar sí crea su venta: ese ya está arriba.)
+    if (!soloMaquina) {
+        let reparto = [];
+        try {
+            reparto = (await turso.execute({
+                sql: `SELECT delivered_at, collected_amount, collected_method FROM deliveries
+                      WHERE company_id = ? AND status = 'delivered' AND sale_id IS NULL AND collected_amount > 0
+                        AND collected_method IN ('Tarjeta', 'Transferencia') AND delivered_at >= ? AND delivered_at < ?`,
+                args: [companyId, diaUTC(mes.desde - DIA), diaUTC(mes.hasta + DIA)],
+            })).rows;
+        } catch {
+            reparto = [];   // empresa sin la tabla de envíos
+        }
+        for (const d of reparto) {
+            anotarAviso(d.collected_method === 'Tarjeta' ? avisos.sinDatafono : avisos.sinCuenta, msDe(d.delivered_at), Number(d.collected_amount) || 0);
+        }
+    }
     for (const c of cajas?.rows || []) {
         const usuario = String(c.usuario || '');
         const abre = msDe(c.opening_time);

@@ -4902,7 +4902,9 @@ export const useStore = create(persist((set, get) => ({
         }
     },
 
-    registerClientPayment: async (client, amount, distributionOrSalesIds, paymentMethod) => {
+    // detalle (opcional): { bankAccountId } en una transferencia, { terminalId } con
+    // tarjeta. Así Fondos sabe a qué cuenta o datáfono llegó el abono.
+    registerClientPayment: async (client, amount, distributionOrSalesIds, paymentMethod, detalle = null) => {
         try {
             const { currentUser, sales, activeCompanyId } = get();
 
@@ -4935,6 +4937,7 @@ export const useStore = create(persist((set, get) => ({
                 distribution,
                 paymentMethod,
                 date: paymentDate,
+                ...(detalle ? { detalle } : {}),
             });
             if (!r?.success) return r || { success: false, error: 'Error registrando el pago' };
 
