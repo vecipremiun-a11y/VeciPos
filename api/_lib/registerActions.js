@@ -4,7 +4,6 @@
 // cliente ya calculadas en la zona horaria de la empresa.
 
 import { verifyPassword } from './auth.js';
-import { diaLocal, saldoDeCuenta, faltaSaldo, NOMBRE_CUENTA_SQL } from './fondosCuentas.js';
 
 async function registerCheck(turso, companyId, session, { userId }) {
     const r = await turso.execute({
@@ -143,58 +142,18 @@ async function registerClose(turso, companyId, session, { registerId, finalAmoun
     return { success: true, forzado: !!override };
 }
 
-// fondoId (Fondos, Fase 2 — Kevin, 7-dic-2026): a qué cuenta de Fondos va un
-// retiro de la caja (lo guardo en el efectivo de fondos, lo deposito en el
-// banco…) o de cuál viene un ingreso (sencillo que sale del efectivo de fondos).
-// Sin esto, la plata que sale de la caja a medio turno no volvía nunca a Fondos
-// (el cierre ya no la trae) y la que entra se contaba dos veces. Va en el mismo
-// batch que el movimiento de caja. Sin fondoId, lo de siempre.
-async function cashMovementAdd(turso, companyId, session, { registerId, type, amount, reason, date, fondoId = null }) {
+// La caja es aparte de Fondos (Kevin, 8-dic-2026): un retiro sale de la caja y
+// un ingreso entra a la caja, siempre en efectivo; la cajera no maneja otra
+// plata. Lo que queda en la caja vuelve a Fondos al cerrarla (final_amount).
+// La app 3.7 todavía puede mandar fondoId: se ignora a propósito.
+async function cashMovementAdd(turso, companyId, session, { registerId, type, amount, reason, date }) {
     if (!registerId || !type) return { success: false, error: 'Faltan datos' };
     const amt = Number(amount) || 0;
     if (amt <= 0) return { success: false, error: 'Monto inválido' };
-    const queries = [{
+    await turso.execute({
         sql: 'INSERT INTO cash_movements (register_id, type, amount, reason, date, company_id) VALUES (?, ?, ?, ?, ?, ?)',
         args: [registerId, type, amt, reason ?? '', date || new Date().toISOString(), companyId],
-    }];
-    if (fondoId !== null && fondoId !== undefined && fondoId !== '') {
-        const [fondo, caja] = await turso.batch([
-            {
-                sql: `SELECT f.id, f.kind, c.timezone,
-                             ${NOMBRE_CUENTA_SQL} AS nombre
-                      FROM finance_funds f LEFT JOIN companies c ON c.id = f.company_id
-                      WHERE f.id = ? AND f.company_id = ? AND f.active = 1`,
-                args: [Number(fondoId), companyId],
-            },
-            {
-                sql: `SELECT COALESCE(u.name, u.username) AS quien FROM cash_registers cr LEFT JOIN users u ON u.id = cr.user_id
-                      WHERE cr.id = ? AND cr.company_id = ?`,
-                args: [registerId, companyId],
-            },
-        ], 'read');
-        const f = fondo.rows[0];
-        if (!f || f.kind === 'terminal') return { success: false, error: 'Esa cuenta de Fondos ya no está disponible. Elige otra.' };
-        if (!caja.rows[0]) return { success: false, error: 'Esa caja no existe' };
-        // Retiro de la caja → entra a la cuenta; ingreso a la caja → sale de ella,
-        // y no puede salir más de lo que tiene.
-        const alaCuenta = type !== 'IN';
-        if (!alaCuenta) {
-            const falta = faltaSaldo(String(f.nombre || 'La cuenta'), await saldoDeCuenta(turso, companyId, f.id), amt);
-            if (falta) return { success: false, error: falta };
-        }
-        const quien = caja.rows[0].quien ? ` · ${caja.rows[0].quien}` : '';
-        const motivo = String(reason || '').trim();
-        queries.push({
-            sql: `INSERT INTO finance_fund_movements
-                  (company_id, fund_id, kind, subtype, amount, movement_date, description, detail, created_by, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            args: [companyId, Number(f.id), alaCuenta ? 'deposit' : 'withdrawal', alaCuenta ? 'from_register' : 'to_register',
-                amt, diaLocal(Date.now(), f.timezone || 'America/Santiago'),
-                `${alaCuenta ? 'Retiro de caja' : 'Ingreso a caja'}${quien}${motivo ? ` · ${motivo}` : ''}`.slice(0, 200),
-                JSON.stringify({ caja: Number(registerId) }), session?.uid ?? null, new Date().toISOString()],
-        });
-    }
-    await turso.batch(queries, 'write');
+    });
     return { success: true };
 }
 
