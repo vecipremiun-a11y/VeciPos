@@ -6,8 +6,10 @@ import { mirrorPurchaseItems } from '../../src/lib/itemNormalization.js';
 import { presentationActions } from './presentationActions.js';
 import { guardarReglasOferta, estabaEnOferta } from './offerActions.js';
 import { syncPresentationsToStoreSinEsperar } from '../integration/client.js';
+import { prepararSalida, revisarSaldo, consultasDeSalida, borrarSalidasLigadas, nuevoGrupoSalida } from './saleDeFondos.js';
 
 const nowIso = () => new Date().toISOString();
+const textoFactura = (numero, proveedor, que = 'Pago factura') => `${que} #${String(numero || '').trim() || 'S/N'}${proveedor ? ` · ${proveedor}` : ''}`;
 
 async function auditLog(turso, companyId, session, action, entity, details) {
     await turso.execute({
@@ -323,22 +325,35 @@ async function purchaseCreate(turso, companyId, session, { purchase }) {
                 : 'Ese producto ya no existe en el inventario',
         }));
 
+    // ── De dónde sale la plata (Fondos, Fase 2) ─────────────────────────
+    // Al contado sale el total; a crédito, el abono inicial (si hay). Se revisa
+    // ANTES de guardar: una cuenta que no sirve no deja una compra a medias.
+    const abonoInicial = purchase.isCredit ? Math.max(0, Math.min(Number(purchase.deposit) || 0, Number(purchase.total) || 0)) : 0;
+    const pagadoAhora = purchase.isCredit ? abonoInicial : Math.max(0, Number(purchase.total) || 0);
+    const planPago = pagadoAhora > 0 ? await prepararSalida(turso, companyId, session, purchase.saleDe) : { tipo: 'fuera' };
+    if (planPago.error) return { success: false, error: planPago.error };
+    const faltaPago = await revisarSaldo(turso, companyId, planPago, pagadoAhora);
+    if (faltaPago) return { success: false, error: faltaPago };
+
     // 1. Insert compra (primero, para enlazar lotes por purchase_id)
     const columnas = `supplier_id, supplier_name, invoice_number, date, total, items, status, user_id,
-                is_credit, credit_days, expiry_date, deposit, payment_method, company_id, payment_observation, payment_document`;
+                is_credit, credit_days, expiry_date, deposit, payment_method, company_id, payment_observation, payment_document, amount_paid`;
     const valores = [
         purchase.supplierId, purchase.supplierName, purchase.invoiceNumber || '', purchase.date,
         purchase.total, JSON.stringify(purchase.items), session?.uid ?? null,
         purchase.isCredit ? 1 : 0, purchase.creditDays || null, purchase.expiryDate || null,
         purchase.deposit || 0, purchase.paymentMethod || 'Efectivo', companyId,
         purchase.observation || null, purchase.document || null,
+        // El abono inicial de una compra a crédito ya está pagado: sin esto, Facturas
+        // mostraba el saldo como si no se hubiera abonado nada (y se volvía a pagar).
+        abonoInicial,
     ];
     let purchaseResult;
     try {
         purchaseResult = clave
             ? await turso.execute({
                 sql: `INSERT INTO purchases (${columnas}, client_key)
-                      VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+                      VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
                 args: [...valores, clave],
             })
             : null;
@@ -360,12 +375,22 @@ async function purchaseCreate(turso, companyId, session, { purchase }) {
     if (!purchaseResult) {
         purchaseResult = await turso.execute({
             sql: `INSERT INTO purchases (${columnas})
-                  VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+                  VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
             args: valores,
         });
     }
     const rawId = purchaseResult.rows[0]?.id || purchaseResult.lastInsertRowid;
     const purchaseId = typeof rawId === 'bigint' ? Number(rawId) : rawId;
+
+    // El pago sale de la cuenta elegida apenas existe la compra (queda ligado a
+    // ella: si se borra la compra, se borra también de Fondos).
+    const salida = consultasDeSalida(planPago, {
+        companyId, session, monto: pagadoAhora, fecha: String(purchase.date || '').slice(0, 10) || null,
+        subtipo: 'purchase',
+        texto: textoFactura(purchase.invoiceNumber, purchase.supplierName, purchase.isCredit ? 'Abono inicial factura' : 'Compra factura'),
+        detalle: { compra: Number(purchaseId) }, grupo: nuevoGrupoSalida('p'),
+    });
+    if (salida.length) await turso.batch(salida, 'write');
 
     // ── Precios revisados en la compra (escala de mayoreo y cajas) ──────
     //
@@ -693,6 +718,9 @@ async function purchaseDelete(turso, companyId, session, { id }) {
     });
     queries.push({ sql: 'DELETE FROM purchases WHERE id = ? AND company_id = ?', args: [id, companyId] });
     await turso.batch(queries);
+    // Lo que se pagó desde Fondos por esta compra deja de descontarse. (Lo que
+    // salió de una caja sí salió del cajón: eso queda en la caja.)
+    await borrarSalidasLigadas(turso, companyId, 'purchase', 'compra', id);
 
     const stockDescontado = lotes
         .filter(l => Number(l.cantidad) > 0 && l.name)
@@ -718,25 +746,71 @@ async function supplierPurchaseSummaryGet(turso, companyId, session, { startDate
 
 // Pagos de facturas de compra (Paso 21) — FIX cross-tenant: antes el UPDATE
 // iba solo por id; ahora siempre filtra por company_id.
-async function invoicePayFull(turso, companyId, session, { ids, paymentDate }) {
+//
+// saleDe (Fondos, Fase 2): de dónde sale la plata del pago —una cuenta de Fondos,
+// la caja abierta de quien paga, o «fuera de los fondos» (lo de antes)—. El pago y
+// su salida van en el mismo batch: quedan los dos o ninguno.
+async function invoicePayFull(turso, companyId, session, { ids, paymentDate, saleDe = null }) {
     const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Number.isFinite);
     if (!list.length) return { success: false, error: 'Sin facturas' };
+    const plan = await prepararSalida(turso, companyId, session, saleDe);
+    if (plan.error) return { success: false, error: plan.error };
     const ph = list.map(() => '?').join(',');
-    await turso.execute({
-        sql: `UPDATE purchases SET amount_paid = total, status = 'paid', payment_date = ? WHERE id IN (${ph}) AND company_id = ?`,
-        args: [paymentDate, ...list, companyId],
-    });
-    await auditLog(turso, companyId, session, 'UPDATE', 'INVOICE_PAY', { ids: list, full: true });
+    // Lo que faltaba pagar de cada una: eso es lo que sale ahora.
+    const facturas = plan.tipo === 'fuera' ? [] : (await turso.execute({
+        sql: `SELECT id, total, COALESCE(amount_paid, 0) AS pagado, invoice_number, supplier_name
+              FROM purchases WHERE id IN (${ph}) AND company_id = ? AND status != 'paid'`,
+        args: [...list, companyId],
+    })).rows;
+    const falta = await revisarSaldo(turso, companyId, plan,
+        facturas.reduce((s, f) => s + (Number(f.total) || 0) - (Number(f.pagado) || 0), 0));
+    if (falta) return { success: false, error: falta };
+    const grupo = nuevoGrupoSalida('p');
+    await turso.batch([
+        {
+            sql: `UPDATE purchases SET amount_paid = total, status = 'paid', payment_date = ? WHERE id IN (${ph}) AND company_id = ?`,
+            args: [paymentDate, ...list, companyId],
+        },
+        ...facturas.flatMap((f) => consultasDeSalida(plan, {
+            companyId, session, monto: (Number(f.total) || 0) - (Number(f.pagado) || 0), fecha: paymentDate,
+            subtipo: 'purchase', texto: textoFactura(f.invoice_number, f.supplier_name),
+            detalle: { compra: Number(f.id) }, grupo,
+        })),
+    ], 'write');
+    await auditLog(turso, companyId, session, 'UPDATE', 'INVOICE_PAY', { ids: list, full: true, saleDe: plan.tipo });
     return { success: true };
 }
 
-async function invoicePayPartial(turso, companyId, session, { id, newPaid, isPaidFull, paymentDate }) {
+// amount: lo que se paga ahora. Si no viene (pantalla anterior), se deduce de
+// newPaid contra lo que ya estaba pagado.
+async function invoicePayPartial(turso, companyId, session, { id, newPaid, isPaidFull, paymentDate, amount = null, saleDe = null }) {
     if (!id) return { success: false, error: 'Falta id' };
-    await turso.execute({
-        sql: 'UPDATE purchases SET amount_paid = ?, status = ?, payment_date = ? WHERE id = ? AND company_id = ?',
-        args: [newPaid, isPaidFull ? 'paid' : 'partial', paymentDate, id, companyId],
-    });
-    await auditLog(turso, companyId, session, 'UPDATE', 'INVOICE_PAY', { id, newPaid });
+    const plan = await prepararSalida(turso, companyId, session, saleDe);
+    if (plan.error) return { success: false, error: plan.error };
+    let salida = [];
+    if (plan.tipo !== 'fuera') {
+        const f = (await turso.execute({
+            sql: 'SELECT id, COALESCE(amount_paid, 0) AS pagado, invoice_number, supplier_name FROM purchases WHERE id = ? AND company_id = ?',
+            args: [id, companyId],
+        })).rows[0];
+        if (!f) return { success: false, error: 'Esa factura no existe' };
+        const monto = Number(amount) > 0 ? Number(amount) : (Number(newPaid) || 0) - (Number(f.pagado) || 0);
+        const falta = await revisarSaldo(turso, companyId, plan, monto);
+        if (falta) return { success: false, error: falta };
+        salida = consultasDeSalida(plan, {
+            companyId, session, monto, fecha: paymentDate, subtipo: 'purchase',
+            texto: textoFactura(f.invoice_number, f.supplier_name), detalle: { compra: Number(f.id) },
+            grupo: nuevoGrupoSalida('p'),
+        });
+    }
+    await turso.batch([
+        {
+            sql: 'UPDATE purchases SET amount_paid = ?, status = ?, payment_date = ? WHERE id = ? AND company_id = ?',
+            args: [newPaid, isPaidFull ? 'paid' : 'partial', paymentDate, id, companyId],
+        },
+        ...salida,
+    ], 'write');
+    await auditLog(turso, companyId, session, 'UPDATE', 'INVOICE_PAY', { id, newPaid, saleDe: plan.tipo });
     return { success: true };
 }
 

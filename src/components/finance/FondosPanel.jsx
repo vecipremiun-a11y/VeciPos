@@ -50,7 +50,11 @@ const ICONO = { cash: Banknote, bank: Landmark, terminal: CreditCard, manual: Wa
 const SUBTIPO = {
     capital: 'Capital ingresado', loan: 'Préstamo recibido', other: 'Otro ingreso',
     owner: 'Retiro del dueño', loan_payment: 'Pago de préstamo', transfer: 'Traspaso', settle: 'Depósito del datáfono',
+    // Fase 2: pagos hechos desde otras pantallas (el texto ya dice qué fue).
+    purchase: 'Pago a proveedor', advance: 'Adelanto de sueldo', from_register: 'Desde la caja', to_register: 'A la caja',
 };
+// Movimientos que nacen en otra pantalla (Facturas, Compras, Personal, Caja).
+const LIGADOS = new Set(['purchase', 'advance', 'from_register', 'to_register']);
 const TIPOS_INGRESO = [['capital', 'Capital del dueño'], ['loan', 'Préstamo'], ['other', 'Otro ingreso']];
 const TIPOS_SALIDA = [['owner', 'Retiro del dueño'], ['loan_payment', 'Pago de préstamo'], ['other', 'Otra salida']];
 
@@ -101,7 +105,7 @@ function textoDe(x, money) {
         case 'cuadratura': return `Cuadratura: contaste ${money(x.contado)}, el sistema decía ${money(x.sistema)}`;
         case 'movimiento': {
             const etiqueta = SUBTIPO[x.subtipo] || (x.monto >= 0 ? 'Plata agregada' : 'Plata sacada');
-            if (x.subtipo === 'transfer' || x.subtipo === 'settle') return x.texto || etiqueta;
+            if (x.subtipo === 'transfer' || x.subtipo === 'settle' || LIGADOS.has(x.subtipo)) return x.texto || etiqueta;
             if (!x.subtipo) return x.texto || etiqueta;
             return x.texto ? `${etiqueta} · ${x.texto}` : etiqueta;
         }
@@ -247,7 +251,10 @@ export default function FondosPanel({
 
     const borrarMovimiento = (x) => {
         const msg = x.subtipo === 'settle' ? '¿Borrar este depósito del datáfono? También se borra su comisión en Gastos.'
-            : x.grupo ? '¿Borrar este traspaso? Se borra de las dos cuentas.' : '¿Borrar este movimiento?';
+            : x.subtipo === 'purchase' ? '¿Quitar este pago de los fondos? La factura sigue como pagada: solo deja de descontarse de esta cuenta (si fue un pago de varias facturas, se quitan todas).'
+                : x.subtipo === 'advance' ? '¿Quitar este adelanto de los fondos? El adelanto sigue anotado en Personal: solo deja de descontarse de esta cuenta.'
+                    : (x.subtipo === 'from_register' || x.subtipo === 'to_register') ? '¿Quitar este movimiento? En la caja sigue anotado: solo deja de contarse en esta cuenta.'
+                        : x.grupo ? '¿Borrar este traspaso? Se borra de las dos cuentas.' : '¿Borrar este movimiento?';
         if (window.confirm(msg)) mutar('fundMovementDelete', { id: x.mov });
     };
 
@@ -421,7 +428,7 @@ export default function FondosPanel({
                         )}
                         {av.sinDatafono?.total > 0 && (
                             <li className="text-[var(--color-text)]">
-                                <b>Ventas con tarjeta sin datáfono:</b> {money(av.sinDatafono.total)} ({av.sinDatafono.cantidad}). No están en ningún datáfono.
+                                <b>Cobros con tarjeta sin datáfono:</b> {money(av.sinDatafono.total)} ({av.sinDatafono.cantidad}). No están en ningún datáfono.
                             </li>
                         )}
                         {av.cajasAbiertas?.length > 0 && (

@@ -3,10 +3,18 @@ import { useStore } from '../../../store/useStore';
 import { X, Save } from 'lucide-react';
 import InputMonto from '../../InputMonto';
 import { format } from 'date-fns';
+import SaleDe from '../../finance/SaleDe';
+import { useSaleDe, paraServidor, revisarSaleDe } from '../../../lib/saleDe';
 
 const AdvanceModal = ({ isOpen, onClose, onSuccess }) => {
-    const { createAdvance, staffMembers, fetchStaffMembers, currentUser } = useStore();
+    const { createAdvance, staffMembers, fetchStaffMembers, currentUser, activeCompanyId } = useStore();
     const [loading, setLoading] = useState(false);
+    // De qué cuenta de Fondos sale el adelanto (Fondos, Fase 2).
+    const opcionesSaleDe = useSaleDe(activeCompanyId, isOpen);
+    const [saleDe, setSaleDe] = useState('fuera');
+    useEffect(() => {
+        if (isOpen && !opcionesSaleDe.cargando) setSaleDe(opcionesSaleDe.porDefecto);
+    }, [isOpen, opcionesSaleDe.cargando, opcionesSaleDe.porDefecto]);
 
     const [formData, setFormData] = useState({
         user_id: '',
@@ -36,7 +44,8 @@ const AdvanceModal = ({ isOpen, onClose, onSuccess }) => {
             amount: parseFloat(formData.amount),
             date: formData.date,
             notes: formData.notes,
-            created_by: currentUser.username
+            created_by: currentUser.username,
+            saleDe: paraServidor(saleDe),
         });
 
         if (result.success) {
@@ -96,6 +105,12 @@ const AdvanceModal = ({ isOpen, onClose, onSuccess }) => {
                         />
                     </div>
 
+                    <SaleDe
+                        opciones={opcionesSaleDe} value={saleDe} onChange={setSaleDe} monto={Number(formData.amount) || 0}
+                        labelClassName="block text-xs font-medium text-[var(--color-text-muted)] mb-1.5 uppercase"
+                        selectClassName="glass-input w-full bg-[var(--color-surface)]"
+                    />
+
                     <div>
                         <label className="block text-xs font-medium text-[var(--color-text-muted)] mb-1.5 uppercase">Notas</label>
                         <textarea
@@ -116,7 +131,8 @@ const AdvanceModal = ({ isOpen, onClose, onSuccess }) => {
                         </button>
                         <button
                             type="submit"
-                            disabled={loading || !formData.user_id || !formData.amount}
+                            disabled={loading || !formData.user_id || !formData.amount || opcionesSaleDe.cargando || (opcionesSaleDe.requerido && !saleDe)
+                                || Boolean(revisarSaleDe(opcionesSaleDe, saleDe, { monto: Number(formData.amount) || 0 }).falta)}
                             className="px-4 py-2 rounded-xl font-bold bg-[var(--color-primary)] text-black hover:bg-cyan-400 transition-colors flex items-center gap-2"
                         >
                             <Save size={18} />

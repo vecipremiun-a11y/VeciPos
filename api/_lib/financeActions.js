@@ -1,7 +1,8 @@
 import {
     SinFondosV2, estadoDeFondos, saldosAl, cajasAbiertasAl, asegurarCuentas, leerBase, cuentaDe,
-    pendientesDelDatafono, msDe, plata,
+    pendientesDelDatafono, msDe, plata, inicioDelControl, saldosAhora, saldoDeCuenta, faltaSaldo, NOMBRE_CUENTA_SQL,
 } from './fondosCuentas.js';
+import { efectivoEnCaja } from './registerActions.js';
 
 const DEFAULT_CATEGORIES = [
     ['Arriendo', '#8b5cf6'],
@@ -547,6 +548,30 @@ async function categoryCreate(turso, companyId, session, { data }) {
     return { success: true };
 }
 
+// Un gasto pagado con una cuenta de Fondos no puede sacar más de lo que esa
+// cuenta tiene (Kevin, 7-dic-2026). Al editar un gasto que ya había salido de la
+// misma cuenta, se revisa solo lo que sale de más: corregir la nota de un gasto
+// viejo no se bloquea porque hoy la cuenta esté corta.
+//   anterior: { status, fund_id, amount } del gasto antes de guardarlo, si existía.
+async function faltaParaGasto(turso, companyId, fondoId, monto, anterior = null) {
+    if (!fondoId) return null;
+    let f;
+    try {
+        f = (await turso.execute({
+            sql: `SELECT f.id, ${NOMBRE_CUENTA_SQL} AS nombre FROM finance_funds f WHERE f.id = ? AND f.company_id = ?`,
+            args: [fondoId, companyId],
+        })).rows[0];
+    } catch (error) {
+        if (missingFunds(error)) return null;
+        throw error;
+    }
+    if (!f) return null;
+    const devolver = anterior && anterior.status === 'paid' && Number(anterior.fund_id) === Number(f.id) ? asNumber(anterior.amount) : 0;
+    if (asNumber(monto) - devolver <= 0) return null;
+    const tiene = await saldoDeCuenta(turso, companyId, f.id);
+    return faltaSaldo(String(f.nombre || 'La cuenta'), tiene === null ? null : tiene + devolver, monto);
+}
+
 async function expenseSave(turso, companyId, session, { data }) {
     const denied = await requireManage(turso, companyId, session);
     if (denied) return denied;
@@ -573,6 +598,20 @@ async function expenseSave(turso, companyId, session, { data }) {
         if (withFund) await turso.batch([main, fund], 'write');
         else await turso.execute(main);
     };
+    if (withFund && data.fund_id && status === 'paid') {
+        let anterior = null;
+        try {
+            anterior = data.id || recurringId
+                ? (await turso.execute(data.id
+                    ? { sql: 'SELECT status, fund_id, amount FROM business_expenses WHERE id = ? AND company_id = ?', args: [data.id, companyId] }
+                    : { sql: 'SELECT status, fund_id, amount FROM business_expenses WHERE recurring_expense_id = ? AND period_key = ? AND company_id = ?', args: [recurringId, periodKey, companyId] })).rows[0] || null
+                : null;
+        } catch (error) {
+            if (!missingFunds(error)) throw error;
+        }
+        const falta = await faltaParaGasto(turso, companyId, data.fund_id, data.amount, anterior);
+        if (falta) return { success: false, error: falta };
+    }
 
     if (data.id) {
         await run({
@@ -645,6 +684,9 @@ async function expensePay(turso, companyId, session, { data }) {
     const withFund = data?.fund_id !== undefined;
 
     const marcarPagado = async (id) => {
+        // Un pendiente todavía no había salido de ninguna cuenta.
+        const falta = withFund ? await faltaParaGasto(turso, companyId, data.fund_id, amount) : null;
+        if (falta) return { success: false, error: falta };
         const res = await turso.execute({
             sql: `UPDATE business_expenses SET amount = ?, status = 'paid', paid_at = ?,
                   payment_method = COALESCE(?, payment_method), updated_at = ?
@@ -845,6 +887,60 @@ async function fundsStatement(turso, companyId, session, { month }) {
         if (error instanceof SinFondosV2 || missingFunds(error)) return { success: true, v2: false };
         throw error;
     }
+}
+
+// «Sale de» (Fondos, Fase 2): las cuentas de donde puede salir un pago de
+// proveedor, una compra o un adelanto, y a donde puede ir un retiro de caja. Solo
+// nombres, sin saldos: la ve también la cajera (basta con ser de la empresa).
+//   iniciado:    la empresa ya cuadró sus fondos → elegir es obligatorio.
+//   cajaAbierta: quien pregunta tiene una caja abierta (opción «De mi caja»).
+async function fundsOptions(turso, companyId, session) {
+    const caja = await turso.execute({
+        sql: "SELECT id FROM cash_registers WHERE user_id = ? AND company_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+        args: [session?.uid ?? null, companyId],
+    });
+    const cajaAbierta = Boolean(caja.rows[0]);
+    let iniciado = false;
+    let saldos = new Map();
+    // Los saldos de las cuentas, solo para quien puede ver los fondos; una cajera
+    // ve los nombres (y el servidor igual frena un pago que no alcanza).
+    const verSaldos = !(await requireView(turso, companyId, session));
+    try {
+        const c = await turso.execute({ sql: 'SELECT 1 FROM finance_fund_counts WHERE company_id = ? LIMIT 1', args: [companyId] });
+        iniciado = c.rows.length > 0;
+        if (iniciado) {
+            // Un banco agregado después de cuadrar todavía no tiene su cuenta: se crea
+            // como lo hace la pestaña Fondos, para que se pueda elegir ya.
+            const r = await turso.execute({
+                sql: `SELECT EXISTS (SELECT 1 FROM bank_accounts b WHERE b.company_id = ? AND b.is_active = 1
+                                       AND NOT EXISTS (SELECT 1 FROM finance_funds f
+                                                       WHERE f.company_id = b.company_id AND f.kind = 'bank' AND f.source_id = b.id)) AS falta_banco,
+                             EXISTS (SELECT 1 FROM finance_funds f WHERE f.company_id = ? AND f.kind = 'cash') AS hay_efectivo`,
+                args: [companyId, companyId],
+            });
+            const { falta_banco: faltaBanco, hay_efectivo: hayEfectivo } = r.rows[0] || {};
+            if (Number(faltaBanco) === 1 || Number(hayEfectivo) !== 1) {
+                const base = await leerBase(turso, companyId);
+                await asegurarCuentas(turso, companyId, base, { momento: inicioDelControl(base), uid: session?.uid || null });
+            }
+        }
+        // Lo que tiene cada cuenta ahora: el selector muestra el saldo y no deja
+        // elegir una cuenta que no alcanza (Kevin, 7-dic-2026).
+        if (verSaldos) saldos = await saldosAhora(turso, companyId);
+    } catch (error) {
+        if (!(error instanceof SinFondosV2) && !missingFunds(error)) throw error;
+    }
+    const [fondos, cajaSaldo] = await Promise.all([
+        loadFunds(turso, companyId),
+        cajaAbierta ? efectivoEnCaja(turso, companyId, Number(caja.rows[0].id)) : null,
+    ]);
+    const cuentas = (fondos || [])
+        .filter((f) => f.active && f.kind !== 'terminal')
+        .map((f) => {
+            const saldo = saldos.get(Number(f.id));
+            return { id: f.id, nombre: f.name, kind: f.kind, saldo: !verSaldos ? null : saldo === undefined ? (f.balance ?? null) : saldo };
+        });
+    return { success: true, iniciado, cajaAbierta, cajaSaldo, cuentas };
 }
 
 // «Cuadrar fondos»: lo que dice el sistema en ese momento, por cuenta.
@@ -1158,4 +1254,5 @@ export const financeActions = {
     fundTransfer: conV2(fundTransfer),
     fundTerminalPending: conV2(fundTerminalPending),
     fundTerminalDeposit: conV2(fundTerminalDeposit),
+    fundsOptions,
 };

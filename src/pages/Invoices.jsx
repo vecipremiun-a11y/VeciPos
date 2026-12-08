@@ -6,6 +6,8 @@ import { format, startOfMonth, endOfMonth, subMonths } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { formatCurrency } from '../utils/formatCurrency';
 import { toast } from '../lib/toast';
+import SaleDe from '../components/finance/SaleDe';
+import { useSaleDe, paraServidor, revisarSaleDe } from '../lib/saleDe';
 
 const Invoices = () => {
     const { fetchPurchaseDetails, deletePurchase, activeCompanyId, suppliers, currentCurrency } = useStore();
@@ -46,6 +48,17 @@ const Invoices = () => {
     const [paymentObservation, setPaymentObservation] = useState('');
     const [paymentDocument, setPaymentDocument] = useState(null);
     const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+    // De qué cuenta de Fondos sale el pago (Fondos, Fase 2).
+    const opcionesSaleDe = useSaleDe(activeCompanyId, paymentModal.open);
+    const [saleDe, setSaleDe] = useState('fuera');
+    useEffect(() => {
+        if (paymentModal.open && !opcionesSaleDe.cargando) setSaleDe(opcionesSaleDe.porDefecto);
+    }, [paymentModal.open, opcionesSaleDe.cargando, opcionesSaleDe.porDefecto]);
+    // Lo que sale ahora: todo lo del proveedor, o el monto escrito.
+    const montoPago = paymentType === 'total'
+        ? (Number(paymentModal.supplier?.total) || 0) - (Number(paymentModal.supplier?.paid) || 0)
+        : (parseFloat(paymentAmount) || 0);
+    const faltaSaleDe = revisarSaleDe(opcionesSaleDe, saleDe, { metodo: paymentMethod, monto: montoPago }).falta;
 
     // Debounce search input
     useEffect(() => {
@@ -308,24 +321,34 @@ const Invoices = () => {
         setIsProcessingPayment(true);
 
         try {
+            let r;
             if (paymentType === 'total') {
                 // Pagar todas las facturas del proveedor
-                await dataApiCall('invoicePayFull', {
+                r = await dataApiCall('invoicePayFull', {
                     companyId: activeCompanyId,
                     ids: paymentModal.supplier.invoices.map(inv => inv.id),
                     paymentDate: format(new Date(), 'yyyy-MM-dd'),
+                    saleDe: paraServidor(saleDe),
                 });
             } else {
                 const amount = parseFloat(paymentAmount) || 0;
                 const newPaid = (paymentModal.invoice.amount_paid || 0) + amount;
                 const isPaidFull = newPaid >= paymentModal.invoice.total;
 
-                await dataApiCall('invoicePayPartial', {
+                r = await dataApiCall('invoicePayPartial', {
                     companyId: activeCompanyId,
                     id: paymentModal.invoice.id,
-                    newPaid, isPaidFull,
+                    newPaid, isPaidFull, amount,
                     paymentDate: format(new Date(), 'yyyy-MM-dd'),
+                    saleDe: paraServidor(saleDe),
                 });
+            }
+            // Antes no se miraba la respuesta: un pago rechazado cerraba el modal
+            // como si hubiera entrado.
+            if (!r?.success) {
+                toast(r?.error ? `No se registró el pago: ${r.error}` : 'No se registró el pago', 'error');
+                setIsProcessingPayment(false);
+                return;
             }
 
             await loadInvoices(0, true);
@@ -740,7 +763,7 @@ const Invoices = () => {
             {/* Payment Modal */}
             {paymentModal.open && (
                 <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-                    <div className="bg-[var(--color-surface)] rounded-2xl w-full max-w-md border border-[var(--glass-border)]">
+                    <div className="bg-[var(--color-surface)] rounded-2xl w-full max-w-md max-h-[92vh] overflow-y-auto border border-[var(--glass-border)]">
                         <div className="p-4 border-b border-[var(--glass-border)] flex justify-between items-center">
                             <h2 className="text-lg font-bold">Registrar Pago</h2>
                             <button onClick={closePaymentModal} className="p-2 hover:bg-white/10 rounded-full"><X size={20} /></button>
@@ -784,6 +807,8 @@ const Invoices = () => {
                                 </select>
                             </div>
 
+                            <SaleDe opciones={opcionesSaleDe} value={saleDe} onChange={setSaleDe} metodo={paymentMethod} monto={montoPago} />
+
                             {/* Observación */}
                             <div>
                                 <label className="text-sm text-[var(--color-text-muted)]">Observación (opcional)</label>
@@ -822,7 +847,7 @@ const Invoices = () => {
                                 </div>
                             </div>
 
-                            <button onClick={handlePayment} disabled={isProcessingPayment} className="w-full py-3 bg-green-500 text-white rounded-lg font-bold hover:bg-green-600 disabled:opacity-50">
+                            <button onClick={handlePayment} disabled={isProcessingPayment || opcionesSaleDe.cargando || (opcionesSaleDe.requerido && !saleDe) || Boolean(faltaSaleDe)} className="w-full py-3 bg-green-500 text-white rounded-lg font-bold hover:bg-green-600 disabled:opacity-50">
                                 {isProcessingPayment ? 'Procesando...' : 'Confirmar Pago'}
                             </button>
                         </div>

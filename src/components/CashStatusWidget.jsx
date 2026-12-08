@@ -11,6 +11,8 @@ import CashClosingModal from './CashClosingModal';
 import CashCloseSuccessModal from './CashCloseSuccessModal';
 import CierreAutorizadoModal from './CierreAutorizadoModal';
 import { formatCurrency } from '../utils/formatCurrency';
+import SaleDe from './finance/SaleDe';
+import { useSaleDe, fondoDe, revisarSaleDe } from '../lib/saleDe';
 
 import { usePermissions } from '../hooks/usePermissions';
 import { createSmartInterval } from '../lib/smartPolling';
@@ -297,12 +299,19 @@ const CashStatusWidget = () => {
         navigate('/dashboard');
     };
 
-    const handleTransactionConfirm = async (amount, reason) => {
+    const handleTransactionConfirm = async (amount, reason, fondoId = null) => {
         if (!txModalType || isProcessing) return;
 
         try {
             setIsProcessing(true);
-            await addCashMovement(cashRegister.id, txModalType, amount, reason);
+            const r = await addCashMovement(cashRegister.id, txModalType, amount, reason, fondoId);
+            // Con una cuenta de Fondos elegida, si no entró hay que decirlo: si no,
+            // la caja y Fondos quedan distintos sin que nadie lo sepa. Si la cuenta
+            // no tiene la plata, el servidor dice cuánto tiene.
+            if (!r.ok && fondoId) {
+                alert(r.error || 'No se registró el movimiento. Revisa la conexión e inténtalo de nuevo.');
+                return;
+            }
             await refreshRegisterStats(cashRegister.id);
             setTxModalType(null);
         } catch (error) {
@@ -653,6 +662,7 @@ const CashStatusWidget = () => {
             <TransactionModal
                 isOpen={!!txModalType}
                 onClose={() => setTxModalType(null)}
+                companyId={activeCompanyId}
                 type={txModalType}
                 onConfirm={handleTransactionConfirm}
                 isProcessing={isProcessing}
@@ -692,9 +702,13 @@ const CashStatusWidget = () => {
     );
 };
 
-const TransactionModal = ({ isOpen, onClose, type, onConfirm, isProcessing }) => {
+const TransactionModal = ({ isOpen, onClose, type, onConfirm, isProcessing, companyId }) => {
     const [amount, setAmount] = useState('');
     const [reason, setReason] = useState('');
+    // Fondos, Fase 2: a qué cuenta va el retiro (lo guardo, lo deposito) o de cuál
+    // viene el ingreso. Si la empresa ya cuadró sus fondos, hay que elegir.
+    const opcionesFondo = useSaleDe(companyId, isOpen);
+    const [fondo, setFondo] = useState('fuera');
 
     useEffect(() => {
         if (isOpen) {
@@ -702,12 +716,19 @@ const TransactionModal = ({ isOpen, onClose, type, onConfirm, isProcessing }) =>
             setReason('');
         }
     }, [isOpen]);
+    useEffect(() => {
+        if (isOpen && !opcionesFondo.cargando) setFondo(opcionesFondo.porDefecto);
+    }, [isOpen, opcionesFondo.cargando, opcionesFondo.porDefecto]);
 
     if (!isOpen) return null;
 
+    // Un ingreso sale de la cuenta elegida: tiene que tener la plata.
+    const montoDeCuenta = type === 'IN' ? (parseFloat(amount) || 0) : 0;
+    const faltaFondo = opcionesFondo.cargando || (opcionesFondo.requerido && !fondo)
+        || Boolean(revisarSaleDe(opcionesFondo, fondo, { monto: montoDeCuenta, conCaja: false }).falta);
     const handleSubmit = () => {
-        if (!amount) return;
-        onConfirm(parseFloat(amount), reason || (type === 'IN' ? 'Ingreso Manual' : 'Retiro Manual'));
+        if (!amount || faltaFondo) return;
+        onConfirm(parseFloat(amount), reason || (type === 'IN' ? 'Ingreso Manual' : 'Retiro Manual'), fondoDe(fondo));
     };
 
     return createPortal(
@@ -743,9 +764,18 @@ const TransactionModal = ({ isOpen, onClose, type, onConfirm, isProcessing }) =>
                         />
                     </div>
 
+                    <SaleDe
+                        opciones={opcionesFondo} value={fondo} onChange={setFondo} conCaja={false} monto={montoDeCuenta}
+                        label={type === 'IN' ? '¿De dónde viene la plata?' : '¿A dónde va la plata?'}
+                        labelClassName="text-sm text-[var(--color-text-muted)] mb-1 block"
+                        selectClassName="glass-input w-full text-sm"
+                        placeholder="Elige una opción"
+                        textoFuera={type === 'IN' ? 'De ninguna cuenta de fondos' : 'A ninguna cuenta (se pagó o se gastó)'}
+                    />
+
                     <button
                         onClick={handleSubmit}
-                        disabled={isProcessing}
+                        disabled={isProcessing || faltaFondo}
                         className={cn(
                             "w-full py-3 rounded-xl font-bold text-black shadow-lg transition-all flex items-center justify-center gap-2",
                             type === 'IN'

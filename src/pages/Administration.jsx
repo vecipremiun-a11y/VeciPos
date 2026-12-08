@@ -14,6 +14,7 @@ import { usePermissions } from '../hooks/usePermissions';
 import { guardarExcel } from '../lib/descargas';
 import InputMonto from '../components/InputMonto';
 import FondosPanel from '../components/finance/FondosPanel';
+import { useSaleDe, cuentaSirve, alcanza } from '../lib/saleDe';
 
 // Fecha de hoy en la hora del local (con toISOString, en Chile pasadas las
 // 21:00 ya era mañana y a fin de mes, el mes siguiente).
@@ -289,6 +290,26 @@ export default function Administration() {
     // Un datáfono no paga nada: su plata llega con el depósito (Fondos v2).
     const fondosActivos = useMemo(() => (data.funds || []).filter(f => f.active && f.kind !== 'terminal'), [data.funds]);
     const nombreFondo = (id) => (data.funds || []).find(f => String(f.id) === String(id))?.name;
+    // Lo que tiene cada cuenta ahora (bancos y efectivo incluidos, ya cuadrados):
+    // al pagar, se ofrecen solo las cuentas del medio elegido —en efectivo no salen
+    // los bancos— y la que no alcanza no se puede elegir (Kevin, 7-dic-2026).
+    const opcionesFondos = useSaleDe(activeCompanyId, Boolean(pago || expenseForm));
+    const saldoFondo = (fondo) => {
+        const c = opcionesFondos.cuentas.find(x => String(x.id) === String(fondo?.id));
+        return c ? c.saldo : (fondo?.balance ?? null);
+    };
+    const sirveFondo = (id, metodo) => {
+        const f = fondosActivos.find(x => String(x.id) === String(id));
+        return Boolean(f) && cuentaSirve(f.kind, metodo);
+    };
+    // ¿La cuenta elegida no tiene la plata? devolver: lo que ese gasto ya había
+    // sacado de la misma cuenta (al editarlo), como lo revisa el servidor.
+    const noAlcanzaFondo = (id, monto, devolver = 0) => {
+        const f = fondosActivos.find(x => String(x.id) === String(id));
+        if (!f || (Number(monto) || 0) - devolver <= 0) return false;
+        const saldo = saldoFondo(f);
+        return !alcanza(saldo === null || saldo === undefined ? null : saldo + devolver, monto);
+    };
 
     // «Pagar»: acceso rápido para pagar una cuenta del local (Kevin,
     // 14-nov-2026). Se cambia el monto (el del recurrente es un estimado), el
@@ -305,12 +326,13 @@ export default function Administration() {
         const previo = item.kind === 'recurring'
             ? data.expenses.find(e => String(e.recurring_expense_id) === String(item.templateId) && e.fund_id)
             : origen;
-        const fondo = fondosActivos.some(f => String(f.id) === String(previo?.fund_id))
+        const metodo = medioCanonico(origen?.payment_method);
+        const fondo = sirveFondo(previo?.fund_id, metodo)
             ? previo.fund_id
-            : fondosActivos.length === 1 ? fondosActivos[0].id : null;
+            : fondosActivos.length === 1 && sirveFondo(fondosActivos[0].id, metodo) ? fondosActivos[0].id : null;
         setError('');
         setPago({
-            ...item, monto: item.amount, metodo: medioCanonico(origen?.payment_method),
+            ...item, monto: item.amount, metodo,
             fecha: today(), cambiarFecha: false, fondo,
         });
     };
@@ -337,6 +359,12 @@ export default function Administration() {
             },
         }, () => setPago(null));
     };
+
+    // Gasto pagado con una cuenta que no alcanza: no se guarda.
+    const gastoAntes = expenseForm?.id ? data.expenses.find(e => String(e.id) === String(expenseForm.id)) : null;
+    const faltaEnGasto = Boolean(fondosOn && expenseForm && expenseForm.status === 'paid' && expenseForm.fund_id
+        && noAlcanzaFondo(expenseForm.fund_id, expenseForm.amount,
+            gastoAntes?.status === 'paid' && String(gastoAntes.fund_id) === String(expenseForm.fund_id) ? Number(gastoAntes.amount) || 0 : 0));
 
     // Registrar / editar gasto: el fondo solo viaja si la base ya tiene fondos.
     const guardarGasto = (event) => {
@@ -856,15 +884,26 @@ export default function Administration() {
                                 <option value="pending">Pendiente</option>
                             </select>
                         </Field>
-                        <Field label="Medio de pago"><input placeholder="Efectivo, transferencia…" value={expenseForm.payment_method || ''} onChange={event => setExpenseForm({ ...expenseForm, payment_method: event.target.value })} className={inputClass} /></Field>
+                        <Field label="Medio de pago"><input placeholder="Efectivo, transferencia…" value={expenseForm.payment_method || ''} onChange={event => setExpenseForm({ ...expenseForm, payment_method: event.target.value, fund_id: !expenseForm.fund_id || sirveFondo(expenseForm.fund_id, event.target.value) ? expenseForm.fund_id : '' })} className={inputClass} /></Field>
                         {fondosOn && (fondosActivos.length > 0 || expenseForm.fund_id) && (
                             <Field label="Sale de">
                                 <select data-prueba="fondo-gasto" value={expenseForm.fund_id || ''} onChange={event => setExpenseForm({ ...expenseForm, fund_id: event.target.value })} className={inputClass}>
                                     <option value="">Fuera de los fondos</option>
-                                    {(data.funds || []).filter(f => (f.active && f.kind !== 'terminal') || String(f.id) === String(expenseForm.fund_id)).map(f => (
-                                        <option key={f.id} value={f.id}>{f.name}{f.balance !== null && f.balance !== undefined ? ` · ${money(f.balance, currentCurrency)}` : ''}</option>
-                                    ))}
+                                    {(data.funds || []).filter(f => (f.active && f.kind !== 'terminal' && cuentaSirve(f.kind, expenseForm.payment_method)) || String(f.id) === String(expenseForm.fund_id)).map(f => {
+                                        const saldo = saldoFondo(f);
+                                        const sinPlata = expenseForm.status === 'paid' && String(f.id) !== String(expenseForm.fund_id) && noAlcanzaFondo(f.id, expenseForm.amount);
+                                        return (
+                                            <option key={f.id} value={f.id} disabled={sinPlata}>
+                                                {`${f.name}${saldo !== null && saldo !== undefined ? ` · ${money(saldo, currentCurrency)}` : ''}${sinPlata ? ' · no alcanza' : ''}`}
+                                            </option>
+                                        );
+                                    })}
                                 </select>
+                                {faltaEnGasto && (
+                                    <span data-prueba="fondo-gasto-falta" className="block mt-1 text-xs text-red-400">
+                                        {nombreFondo(expenseForm.fund_id)} no tiene saldo suficiente para este gasto.
+                                    </span>
+                                )}
                             </Field>
                         )}
                         <div className="sm:col-span-2">
@@ -872,7 +911,7 @@ export default function Administration() {
                         </div>
                         <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
                             <button type="button" onClick={() => setExpenseForm(null)} className="px-4 py-2 rounded-lg border border-[var(--glass-border)] text-[var(--color-text)]">Cancelar</button>
-                            <button disabled={saving} className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-black font-bold disabled:opacity-50">{saving ? 'Guardando…' : 'Guardar'}</button>
+                            <button disabled={saving || faltaEnGasto} className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-black font-bold disabled:opacity-50">{saving ? 'Guardando…' : 'Guardar'}</button>
                         </div>
                     </form>
                 </Modal>
@@ -914,7 +953,7 @@ export default function Administration() {
                                         type="button"
                                         data-prueba="medio-pago"
                                         aria-pressed={sinTildes(pago.metodo) === sinTildes(m)}
-                                        onClick={() => setPago({ ...pago, metodo: m })}
+                                        onClick={() => setPago({ ...pago, metodo: m, fondo: sirveFondo(pago.fondo, m) ? pago.fondo : null })}
                                         className={`px-3 py-2.5 rounded-lg border text-sm transition-colors ${sinTildes(pago.metodo) === sinTildes(m)
                                             ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 text-[var(--color-primary)] font-bold'
                                             : 'border-[var(--glass-border)] text-[var(--color-text)]'}`}
@@ -928,28 +967,31 @@ export default function Administration() {
                         {/* De qué fondo sale la plata (caja chica, capital…). No es la caja de ventas. */}
                         {fondosOn && fondosActivos.length > 0 && (() => {
                             const elegido = fondosActivos.find(f => String(f.id) === String(pago.fondo));
-                            const queda = elegido && elegido.balance !== null && elegido.balance !== undefined ? elegido.balance - (Number(pago.monto) || 0) : null;
+                            const saldoElegido = elegido ? saldoFondo(elegido) : null;
+                            const queda = saldoElegido !== null && saldoElegido !== undefined ? saldoElegido - (Number(pago.monto) || 0) : null;
                             return (
                                 <div className="space-y-1.5">
                                     <span className="text-xs text-[var(--color-text-muted)]">Sale de</span>
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        {[...fondosActivos.map(f => ({ id: f.id, nombre: f.name, saldo: f.balance ?? undefined })), { id: null, nombre: 'Fuera de los fondos' }].map(op => {
+                                        {[...fondosActivos.filter(f => cuentaSirve(f.kind, pago.metodo)).map(f => ({ id: f.id, nombre: f.name, saldo: saldoFondo(f) ?? undefined })), { id: null, nombre: 'Fuera de los fondos' }].map(op => {
                                             const activo = String(op.id ?? '') === String(pago.fondo ?? '');
+                                            const noAlcanza = op.saldo !== undefined && !alcanza(op.saldo, pago.monto);
                                             return (
                                                 <button
                                                     key={op.id ?? 'ninguno'}
                                                     type="button"
                                                     data-prueba="fondo-pago"
                                                     aria-pressed={activo}
+                                                    disabled={noAlcanza && !activo}
                                                     onClick={() => setPago({ ...pago, fondo: op.id })}
-                                                    className={`px-3 py-2 rounded-lg border text-sm text-left transition-colors ${activo
+                                                    className={`px-3 py-2 rounded-lg border text-sm text-left transition-colors disabled:opacity-40 ${activo
                                                         ? 'border-[var(--color-primary)] bg-[var(--color-primary)]/10 text-[var(--color-primary)] font-bold'
                                                         : 'border-[var(--glass-border)] text-[var(--color-text)]'}`}
                                                 >
                                                     <span className="block truncate">{op.nombre}</span>
                                                     {op.saldo !== undefined && (
                                                         <span className={`block text-[11px] font-normal ${op.saldo < 0 ? 'text-red-400' : 'text-[var(--color-text-muted)]'}`}>
-                                                            Saldo {money(op.saldo, currentCurrency)}
+                                                            Saldo {money(op.saldo, currentCurrency)}{noAlcanza ? ' · no alcanza' : ''}
                                                         </span>
                                                     )}
                                                 </button>
@@ -957,8 +999,8 @@ export default function Administration() {
                                         })}
                                     </div>
                                     {elegido && queda !== null && queda < 0 && (
-                                        <p data-prueba="aviso-saldo" className="text-xs text-amber-400">
-                                            {elegido.name} queda en {money(queda, currentCurrency)}.
+                                        <p data-prueba="aviso-saldo" className="text-xs text-red-400">
+                                            {elegido.name} tiene {money(saldoElegido, currentCurrency)}: no alcanza para este pago. Elige otra cuenta.
                                         </p>
                                     )}
                                 </div>
@@ -988,7 +1030,7 @@ export default function Administration() {
 
                         <div className="flex justify-end gap-2 pt-1">
                             <button type="button" onClick={() => setPago(null)} className="px-4 py-2 rounded-lg border border-[var(--glass-border)] text-[var(--color-text)]">Cancelar</button>
-                            <button data-prueba="confirmar-pago" disabled={saving || !(Number(pago.monto) > 0)} className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-black font-bold disabled:opacity-50">
+                            <button data-prueba="confirmar-pago" disabled={saving || !(Number(pago.monto) > 0) || (fondosOn && noAlcanzaFondo(pago.fondo, pago.monto))} className="px-4 py-2 rounded-lg bg-[var(--color-primary)] text-black font-bold disabled:opacity-50">
                                 {saving ? 'Pagando…' : `Pagar ${money(pago.monto, currentCurrency)}`}
                             </button>
                         </div>

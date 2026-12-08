@@ -9,6 +9,8 @@ import { toast } from '../lib/toast';
 import { reportCall } from '../lib/dataApi';
 import { formatCurrency } from '../utils/formatCurrency';
 import { aInputLocal, deInputLocal, finDelDia, resumenOferta } from '../lib/ofertas';
+import SaleDe from '../components/finance/SaleDe';
+import { useSaleDe, paraServidor, revisarSaleDe } from '../lib/saleDe';
 
 /**
  * El botón de "Precios" de un renglón: muestra si el producto tiene escala de
@@ -158,6 +160,15 @@ const Purchases = () => {
     // el borrador. Los reintentos —también después de salir y volver— mandan la
     // misma, y el servidor no la duplica. Se renueva al guardar o descartar.
     const claveCompra = useRef(borrador?.claveCompra || nuevaClaveCompra());
+    // De qué cuenta de Fondos sale lo que se paga al guardar (Fondos, Fase 2): al
+    // contado, el total; a crédito, el abono inicial. Se vuelve a pedir después de
+    // cada compra (la caja pudo cerrarse entremedio).
+    const [vueltaSaleDe, setVueltaSaleDe] = useState(0);
+    const opcionesSaleDe = useSaleDe(activeCompanyId, vueltaSaleDe + 1);
+    const [saleDe, setSaleDe] = useState('fuera');
+    useEffect(() => {
+        if (!opcionesSaleDe.cargando) setSaleDe(opcionesSaleDe.porDefecto);
+    }, [opcionesSaleDe.cargando, opcionesSaleDe.porDefecto]);
     const [entryForm, setEntryForm] = useState(() => borrador?.entryForm || ENTRADA_VACIA);
 
     // Right Column: Invoice Details
@@ -600,6 +611,16 @@ const Purchases = () => {
 
         const supplier = suppliers.find(s => s.id === parseInt(invoiceData.supplierId));
 
+        if (pagadoAlGuardar > 0 && opcionesSaleDe.requerido && !saleDe) {
+            toast('Elige de dónde sale la plata de la compra (campo «Sale de»).', 'error');
+            return;
+        }
+        const { falta: faltaSaleDe } = revisarSaleDe(opcionesSaleDe, saleDe, { metodo: medioSaleDe, monto: pagadoAlGuardar });
+        if (faltaSaleDe) {
+            toast(faltaSaleDe, 'error');
+            return;
+        }
+
         // Convert document file to base64 if exists
         let documentBase64 = null;
         if (invoiceData.document) {
@@ -632,6 +653,7 @@ const Purchases = () => {
             // La misma clave en cada reintento de ESTA compra: si un intento
             // anterior sí entró, el servidor contesta con esa y no la duplica.
             claveCliente: claveCompra.current,
+            saleDe: paraServidor(saleDe),
         };
 
         // `addPurchase` devuelve un OBJETO, siempre. Acá se leía como si fuera
@@ -679,6 +701,7 @@ const Purchases = () => {
             }
             setInvoiceItems([]);
             setInvoiceData({ ...invoiceData, invoiceNumber: '', observation: '', document: null });
+            setVueltaSaleDe(v => v + 1);
         } else if (res?._network) {
             // Sin respuesta no quiere decir que no se guardó: el servidor puede
             // haber terminado igual. Reintentar es seguro (misma clave).
@@ -709,6 +732,11 @@ const Purchases = () => {
     const subtotal = invoiceItems.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
     const taxAmount = invoiceItems.reduce((sum, item) => sum + ((parseFloat(item.total) || 0) * ((parseFloat(item.tax) || 0) / 100)), 0);
     const totalAmount = subtotal + taxAmount;
+    // Lo que se paga al guardar: al contado, todo; a crédito, el abono inicial.
+    const pagadoAlGuardar = invoiceData.isCredit ? (parseFloat(invoiceData.deposit) || 0) : totalAmount;
+    // Al contado, el método filtra las cuentas; el abono de una compra a crédito no
+    // pide método, así que ahí se ofrecen todas.
+    const medioSaleDe = invoiceData.isCredit ? null : invoiceData.paymentMethod;
 
     // Código del proveedor + escala y cajas del producto que se está cargando.
     // Va en el mismo panel que costo y precio de venta (celular y escritorio).
@@ -1063,6 +1091,14 @@ const Purchases = () => {
                                     <option value="Transferencia">Transferencia</option>
                                 </select>
                             </div>
+                            {(!invoiceData.isCredit || pagadoAlGuardar > 0) && (
+                                <SaleDe
+                                    opciones={opcionesSaleDe} value={saleDe} onChange={setSaleDe}
+                                    metodo={medioSaleDe} monto={pagadoAlGuardar}
+                                    labelClassName="block text-xs text-[var(--color-text-muted)] mb-1"
+                                    selectClassName="glass-input w-full"
+                                />
+                            )}
                             <div>
                                 <label className="block text-xs text-[var(--color-text-muted)] mb-1">Comprobante (opcional)</label>
                                 <label className="flex items-center gap-2 p-3 bg-[var(--color-surface)] border border-dashed border-[var(--glass-border)] rounded-lg cursor-pointer">
@@ -1527,6 +1563,16 @@ const Purchases = () => {
                                             <option value="Transferencia">Transferencia Bancaria</option>
                                         </select>
                                     </div>
+                                    {/* Al contado también sale plata de algún lado (Kevin, 7-dic-2026):
+                                        el selector va al lado del método, con cualquier método y aunque
+                                        todavía no haya productos. */}
+                                    <SaleDe
+                                        opciones={opcionesSaleDe} value={saleDe} onChange={setSaleDe}
+                                        metodo={medioSaleDe} monto={pagadoAlGuardar}
+                                        className="flex-1 min-w-0"
+                                        labelClassName="block text-xs text-[var(--color-text-muted)] mb-1"
+                                        selectClassName="glass-input w-full"
+                                    />
                                     <div>
                                         <label className="block text-xs text-[var(--color-text-muted)] mb-1">Comprobante</label>
                                         <label className="flex items-center gap-2 px-4 py-2.5 bg-[var(--color-surface)] border border-dashed border-[var(--glass-border)] rounded-lg cursor-pointer hover:bg-white/5 transition-colors">
@@ -1552,6 +1598,16 @@ const Purchases = () => {
                                         </button>
                                     )}
                                 </div>
+                            )}
+                            {invoiceData.isCredit && pagadoAlGuardar > 0 && (
+                                <SaleDe
+                                    opciones={opcionesSaleDe} value={saleDe} onChange={setSaleDe}
+                                    label="El abono inicial sale de"
+                                    monto={pagadoAlGuardar}
+                                    className="mt-4 max-w-md"
+                                    labelClassName="block text-xs text-[var(--color-text-muted)] mb-1"
+                                    selectClassName="glass-input w-full"
+                                />
                             )}
                         </div>
                     </div>

@@ -4,6 +4,7 @@
 // cliente ya calculadas en la zona horaria de la empresa.
 
 import { verifyPassword } from './auth.js';
+import { diaLocal, saldoDeCuenta, faltaSaldo, NOMBRE_CUENTA_SQL } from './fondosCuentas.js';
 
 async function registerCheck(turso, companyId, session, { userId }) {
     const r = await turso.execute({
@@ -142,14 +143,58 @@ async function registerClose(turso, companyId, session, { registerId, finalAmoun
     return { success: true, forzado: !!override };
 }
 
-async function cashMovementAdd(turso, companyId, session, { registerId, type, amount, reason, date }) {
+// fondoId (Fondos, Fase 2 — Kevin, 7-dic-2026): a qué cuenta de Fondos va un
+// retiro de la caja (lo guardo en el efectivo de fondos, lo deposito en el
+// banco…) o de cuál viene un ingreso (sencillo que sale del efectivo de fondos).
+// Sin esto, la plata que sale de la caja a medio turno no volvía nunca a Fondos
+// (el cierre ya no la trae) y la que entra se contaba dos veces. Va en el mismo
+// batch que el movimiento de caja. Sin fondoId, lo de siempre.
+async function cashMovementAdd(turso, companyId, session, { registerId, type, amount, reason, date, fondoId = null }) {
     if (!registerId || !type) return { success: false, error: 'Faltan datos' };
     const amt = Number(amount) || 0;
     if (amt <= 0) return { success: false, error: 'Monto inválido' };
-    await turso.execute({
+    const queries = [{
         sql: 'INSERT INTO cash_movements (register_id, type, amount, reason, date, company_id) VALUES (?, ?, ?, ?, ?, ?)',
         args: [registerId, type, amt, reason ?? '', date || new Date().toISOString(), companyId],
-    });
+    }];
+    if (fondoId !== null && fondoId !== undefined && fondoId !== '') {
+        const [fondo, caja] = await turso.batch([
+            {
+                sql: `SELECT f.id, f.kind, c.timezone,
+                             ${NOMBRE_CUENTA_SQL} AS nombre
+                      FROM finance_funds f LEFT JOIN companies c ON c.id = f.company_id
+                      WHERE f.id = ? AND f.company_id = ? AND f.active = 1`,
+                args: [Number(fondoId), companyId],
+            },
+            {
+                sql: `SELECT COALESCE(u.name, u.username) AS quien FROM cash_registers cr LEFT JOIN users u ON u.id = cr.user_id
+                      WHERE cr.id = ? AND cr.company_id = ?`,
+                args: [registerId, companyId],
+            },
+        ], 'read');
+        const f = fondo.rows[0];
+        if (!f || f.kind === 'terminal') return { success: false, error: 'Esa cuenta de Fondos ya no está disponible. Elige otra.' };
+        if (!caja.rows[0]) return { success: false, error: 'Esa caja no existe' };
+        // Retiro de la caja → entra a la cuenta; ingreso a la caja → sale de ella,
+        // y no puede salir más de lo que tiene.
+        const alaCuenta = type !== 'IN';
+        if (!alaCuenta) {
+            const falta = faltaSaldo(String(f.nombre || 'La cuenta'), await saldoDeCuenta(turso, companyId, f.id), amt);
+            if (falta) return { success: false, error: falta };
+        }
+        const quien = caja.rows[0].quien ? ` · ${caja.rows[0].quien}` : '';
+        const motivo = String(reason || '').trim();
+        queries.push({
+            sql: `INSERT INTO finance_fund_movements
+                  (company_id, fund_id, kind, subtype, amount, movement_date, description, detail, created_by, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            args: [companyId, Number(f.id), alaCuenta ? 'deposit' : 'withdrawal', alaCuenta ? 'from_register' : 'to_register',
+                amt, diaLocal(Date.now(), f.timezone || 'America/Santiago'),
+                `${alaCuenta ? 'Retiro de caja' : 'Ingreso a caja'}${quien}${motivo ? ` · ${motivo}` : ''}`.slice(0, 200),
+                JSON.stringify({ caja: Number(registerId) }), session?.uid ?? null, new Date().toISOString()],
+        });
+    }
+    await turso.batch(queries, 'write');
     return { success: true };
 }
 
@@ -252,6 +297,34 @@ async function registerActiveList(turso, companyId) {
 // cajas ya cerradas de antes de la migración y se pide bajo demanda, no en bucle.
 function saleBelongsToRegister(registerId) {
     return { sql: 'register_id = ?', args: [registerId] };
+}
+
+/**
+ * El efectivo que hay en una caja abierta según lo registrado: apertura + ventas
+ * en efectivo + ingresos − retiros (el mismo cálculo que registerActiveList).
+ * Para «Sale de» (Fondos, Fase 2): no se paga desde la caja más de lo que tiene.
+ */
+export async function efectivoEnCaja(turso, companyId, registerId) {
+    const owns = saleBelongsToRegister(registerId);
+    const [caja, ventas, movs] = await turso.batch([
+        { sql: 'SELECT opening_amount FROM cash_registers WHERE id = ? AND company_id = ?', args: [registerId, companyId] },
+        {
+            sql: `SELECT total, payment_method, payment_details FROM sales
+                  WHERE company_id = ? AND status != 'cancelled' AND ${owns.sql} AND payment_method IN ('Efectivo', 'Mixto')`,
+            args: [companyId, ...owns.args],
+        },
+        {
+            sql: `SELECT COALESCE(SUM(CASE WHEN type = 'IN' THEN amount ELSE -amount END), 0) AS neto
+                  FROM cash_movements WHERE register_id = ? AND company_id = ?`,
+            args: [registerId, companyId],
+        },
+    ], 'read');
+    let efectivo = Number(caja.rows[0]?.opening_amount) || 0;
+    for (const v of ventas.rows) {
+        if (v.payment_method === 'Efectivo') efectivo += Number(v.total) || 0;
+        else mixedPortions(v.payment_details).forEach((m) => { if (m.method === 'Efectivo') efectivo += Number(m.amount) || 0; });
+    }
+    return Math.round((efectivo + (Number(movs.rows[0]?.neto) || 0)) * 100) / 100;
 }
 
 async function registerStats(turso, companyId, session, { registerId }) {

@@ -5262,17 +5262,21 @@ export const useStore = create(persist((set, get) => ({
         }
     },
 
-    addCashMovement: async (registerId, type, amount, reason) => {
+    // fondoId (opcional, Fondos Fase 2): a qué cuenta va el retiro / de cuál viene
+    // el ingreso. Devuelve { ok, error }: el error del servidor (p. ej. «la cuenta
+    // no alcanza») llega a quien registra el movimiento.
+    addCashMovement: async (registerId, type, amount, reason, fondoId = null) => {
         try {
             const r = await userApiCall('cashMovementAdd', {
                 companyId: get().activeCompanyId,
                 registerId, type, amount, reason,
+                ...(fondoId ? { fondoId } : {}),
                 date: getNowInCompanyTime(get().currentCompanyTimezone).toISOString(),
             });
-            return Boolean(r?.success);
+            return { ok: Boolean(r?.success), error: r?.success ? null : (r?.error || null) };
         } catch (e) {
             console.error("Add cash movement error", e);
-            return false;
+            return { ok: false, error: null };
         }
     },
 

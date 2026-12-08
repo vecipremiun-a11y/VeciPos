@@ -439,6 +439,8 @@ export async function eventosDeVentas(turso, companyId, base, desde, hasta, mes 
 const SUBTIPOS_TEXTO = {
     capital: 'Capital ingresado', loan: 'Préstamo recibido', other: 'Ingreso', owner: 'Retiro del dueño',
     loan_payment: 'Pago de préstamo', transfer: 'Traspaso', settle: 'Depósito del datáfono',
+    // Fase 2 (saleDeFondos.js y la caja): pagos y movimientos que nacen en otra pantalla.
+    purchase: 'Pago a proveedor', advance: 'Adelanto de sueldo', from_register: 'Desde la caja', to_register: 'A la caja',
 };
 
 function eventosAMano(base) {
@@ -667,6 +669,48 @@ export async function saldosAl(turso, companyId, instante, base = null) {
     for (const m of base.maquinas) if (m.activo && !cuentaDe(base, 'terminal', m.id)) lineas.push({ fund_id: null, kind: 'terminal', source_id: m.id, nombre: `Datáfono ${m.nombre}`, sistema: null });
     lineas.sort((a, b) => ORDEN[a.kind] - ORDEN[b.kind]);
     return { base, lineas };
+}
+
+/**
+ * Lo que tiene cada cuenta en este momento, por id (null: una cuenta automática
+ * que todavía no se cuadra, así que no se sabe). Para «Sale de» (Kevin,
+ * 7-dic-2026): no se paga con una cuenta que no tiene la plata. A diferencia de
+ * saldosAl, trae todas las cuentas, también las que están en cero.
+ */
+export async function saldosAhora(turso, companyId, ahora = Date.now(), base = null) {
+    base = base || await leerBase(turso, companyId);
+    const { eventos } = await cargar(turso, companyId, base, ahora, ahora + 1, { desde: ahora, hasta: ahora + 1 });
+    return new Map(calcular(base, eventos, ahora, ahora + 1).map((f) => [Number(f.cuenta.id), f.quedo]));
+}
+
+/** Lo que tiene una cuenta ahora; null si no se sabe (sin cuadrar o sin la migración 0045). */
+export async function saldoDeCuenta(turso, companyId, fondoId) {
+    try {
+        const s = (await saldosAhora(turso, companyId)).get(Number(fondoId));
+        return s === undefined || s === null ? null : s;
+    } catch (e) {
+        if (e instanceof SinFondosV2) return null;
+        throw e;
+    }
+}
+
+/** El nombre de una cuenta (alias f de finance_funds), como lo ve quien paga. */
+export const NOMBRE_CUENTA_SQL = `CASE f.kind
+    WHEN 'cash' THEN 'Efectivo de fondos'
+    WHEN 'bank' THEN COALESCE((SELECT b.owner_name || ' · ' || b.bank_name FROM bank_accounts b
+                               WHERE b.id = f.source_id AND b.company_id = f.company_id), f.name)
+    ELSE f.name END`;
+
+const pesos = (n) => `$${(Number(n) || 0).toLocaleString('es-CL', { maximumFractionDigits: 2 })}`;
+
+/**
+ * null si alcanza; si no, el texto para quien paga. No dice cuánto tiene la
+ * cuenta: quien paga puede ser una cajera que no ve los saldos.
+ */
+export function faltaSaldo(nombre, tiene, monto) {
+    if (tiene === null || tiene === undefined) return null;
+    if (plata(tiene) >= plata(monto)) return null;
+    return `${nombre} no tiene saldo suficiente para pagar ${pesos(monto)}. Elige otra cuenta.`;
 }
 
 /** Las cajas abiertas en un momento: su sencillo ya salió del efectivo. */

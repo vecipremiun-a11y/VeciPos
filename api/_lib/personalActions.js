@@ -7,6 +7,7 @@
 
 import { appendAttendanceRecord, verifyChain } from './attendanceChain.js';
 import { rutIsValid, normalizeRut } from './rut.js';
+import { prepararSalida, revisarSaldo, consultasDeSalida, borrarSalidasLigadas } from './saleDeFondos.js';
 
 // Columnas de users que el módulo Personal puede tocar (ficha laboral + pago).
 const LABOR_FIELDS = new Set([
@@ -552,16 +553,35 @@ async function advancesFetch(turso, companyId, session, { userId, startDate, end
     return { success: true, rows: r.rows };
 }
 
+// data.saleDe (Fondos, Fase 2): de dónde sale la plata del adelanto (ver
+// saleDeFondos.js). Se revisa antes de guardar; la salida queda ligada al adelanto.
 async function advanceCreate(turso, companyId, session, { data }) {
-    await turso.execute({
+    const plan = await prepararSalida(turso, companyId, session, data?.saleDe ?? null);
+    if (plan.error) return { success: false, error: plan.error };
+    const falta = await revisarSaldo(turso, companyId, plan, data?.amount);
+    if (falta) return { success: false, error: falta };
+    const fecha = data.advance_date || data.date || nowIso().split('T')[0];
+    const res = await turso.execute({
         sql: `INSERT INTO salary_advances
               (company_id, user_id, amount, advance_date, reason, pay_method, status, created_by, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+              VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?) RETURNING id`,
         args: [companyId, data.user_id, data.amount,
-            data.advance_date || data.date || nowIso().split('T')[0],
-            data.reason || data.notes || '', data.pay_method || 'transfer',
+            fecha,
+            data.reason || data.notes || '', data.pay_method || (plan.tipo === 'caja' ? 'cash' : 'transfer'),
             session?.username || 'System', nowIso()],
     });
+    if (plan.tipo !== 'fuera') {
+        const id = Number(res.rows[0]?.id ?? res.lastInsertRowid);
+        const quien = (await turso.execute({
+            sql: 'SELECT COALESCE(name, username) AS nombre FROM users WHERE id = ?',
+            args: [data.user_id],
+        })).rows[0]?.nombre;
+        const salida = consultasDeSalida(plan, {
+            companyId, session, monto: data.amount, fecha, subtipo: 'advance',
+            texto: `Adelanto de sueldo${quien ? ` · ${quien}` : ''}`, detalle: { adelanto: id },
+        });
+        if (salida.length) await turso.batch(salida, 'write');
+    }
     return { success: true };
 }
 
@@ -578,6 +598,8 @@ async function advanceDelete(turso, companyId, session, { id }) {
         sql: 'DELETE FROM salary_advances WHERE id = ? AND company_id = ?',
         args: [id, companyId],
     });
+    // Lo que salió de Fondos por este adelanto deja de descontarse.
+    await borrarSalidasLigadas(turso, companyId, 'advance', 'adelanto', id);
     return { success: true };
 }
 
