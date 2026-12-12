@@ -80,6 +80,20 @@ const EJECUTAR = {
         return r?.success ? listo(`Listo: ${datos.name} quedó creado como proveedor (proveedor_id ${r.supplier?.id}).`) : fallo(r, 'No se pudo crear el proveedor.');
     },
 
+    // El control entero en un viaje (controlBulk): mismo rastro que el control a mano.
+    control_inventario: async ({ datos }) => {
+        const r = await dataApiCall('controlBulk', { companyId: S().activeCompanyId, ...datos });
+        if (!r?.success) {
+            return r?._network
+                ? { success: false, error: 'No llegó la respuesta del servidor. Antes de confirmar de nuevo, mira en Control de Inventario → Historial si el control ya quedó guardado.' }
+                : fallo(r, 'No se pudo aplicar el conteo.');
+        }
+        // Igual que al contar a mano: las alertas de stock se revisan con el número nuevo.
+        try { S().checkInventoryAlerts?.(r.productIds); } catch { /* las alertas no frenan el conteo */ }
+        const st = r.stats || {};
+        return listo(`Listo: el control «${r.name}» quedó guardado con ${st.totalCounted} productos (${st.matched} cuadrados, ${st.missing} faltantes, ${st.surplus} sobrantes) y el stock actualizado. Lo ves en Control de Inventario → Historial.`);
+    },
+
     // Memoria y recordatorios (Fase 2): no hay pantalla de antes, van directo a su acción.
     anotar: ({ datos }) => memoria('anotar', { texto: datos.texto },
         () => 'Listo, lo voy a tener presente. Lo puedes ver o borrar en Memoria.'),

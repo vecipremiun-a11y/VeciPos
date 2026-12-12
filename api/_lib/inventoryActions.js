@@ -3,6 +3,7 @@
 // Los audit_logs y stock_adjustments se firman con el usuario de la sesión.
 
 import { filtroBusquedaProducto } from './busquedaProductos.js';
+import { tienePermiso } from './aiGuards.js';
 
 const nowIso = () => new Date().toISOString();
 const userName = (session) => session?.username || 'Desconocido';
@@ -295,6 +296,92 @@ async function controlComplete(turso, companyId, session, { controlId }) {
     return { success: true };
 }
 
+/**
+ * Un control de inventario entero de una vez: lo que hace VECI cuando le piden
+ * «cuádrame estos» (Kevin, 11-dic-2026: 131 productos de Coca Cola a 0).
+ *
+ * Deja exactamente el mismo rastro que el control hecho a mano —el control con su
+ * reporte, un renglón por producto, el stock nuevo, el ajuste con motivo
+ * 'control_inventario' y la auditoría—, pero en UN viaje: a mano son seis consultas
+ * por producto, y 131 productos uno por uno pasaban de un minuto.
+ *
+ * El stock del sistema se lee DENTRO del batch, al momento de aplicar: si se vendió
+ * algo entre la propuesta y el «sí», la diferencia sale contra el stock de ese
+ * momento, igual que al contar a mano. Si el batch falla no cambia ningún producto
+ * y el control queda anulado.
+ */
+const MAX_CONTEO = 500;
+async function controlBulk(turso, companyId, session, { name, type = 'free', category = null, items }) {
+    if (!(await tienePermiso(turso, session?.uid, companyId, 'inventory_control.create'))) {
+        return { success: false, error: 'No tienes permiso para hacer controles de inventario.' };
+    }
+    const lista = (Array.isArray(items) ? items : [])
+        .map((i) => ({ productId: Number(i?.productId), contado: Math.round(Number(i?.countedStock) * 1000) / 1000 }))
+        .filter((i) => Number.isInteger(i.productId) && i.productId > 0 && Number.isFinite(i.contado) && i.contado >= 0);
+    const unicos = [...new Map(lista.map((i) => [i.productId, i])).values()];
+    if (!unicos.length) return { success: false, error: 'No hay productos para contar.' };
+    if (unicos.length > MAX_CONTEO) return { success: false, error: `Un control puede tener hasta ${MAX_CONTEO} productos.` };
+    const nombre = String(name || '').trim().slice(0, 120) || 'Control de VECI';
+    const tipo = ['free', 'supplier', 'category'].includes(type) ? type : 'free';
+
+    // Solo productos de esta empresa: un id ajeno se descarta acá.
+    const ids = unicos.map((i) => i.productId);
+    const propios = await turso.execute({
+        sql: `SELECT id FROM products WHERE company_id = ? AND id IN (${ids.map(() => '?').join(',')})`,
+        args: [companyId, ...ids],
+    });
+    const existen = new Set(propios.rows.map((r) => Number(r.id)));
+    const aContar = unicos.filter((i) => existen.has(i.productId));
+    if (!aContar.length) return { success: false, error: 'Esos productos no existen en esta empresa.' };
+
+    const now = nowIso();
+    const quien = userName(session);
+    const uid = session?.uid ?? null;
+    const creado = await turso.execute({
+        sql: `INSERT INTO inventory_controls (company_id, user_id, user_name, name, type, category, status, total_products, counted_products, started_at, completed_at, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?) RETURNING id`,
+        args: [companyId, uid, quien, nombre, tipo, category || null, aContar.length, aContar.length, now, now, now],
+    });
+    const controlId = Number(creado.rows[0]?.id);
+
+    const stmts = [];
+    for (const { productId, contado } of aContar) {
+        const p = [productId, companyId];
+        // El renglón y el ajuste antes de tocar el stock: leen el de antes.
+        stmts.push({
+            sql: `INSERT INTO inventory_control_items (control_id, product_id, product_name, product_sku, system_stock, counted_stock, difference, cost, counted_at)
+                  SELECT ?, id, name, COALESCE(sku, ''), stock, ?, ROUND(? - stock, 3), COALESCE(cost, 0), ? FROM products WHERE id = ? AND company_id = ?`,
+            args: [controlId, contado, contado, now, ...p],
+        });
+        stmts.push({
+            sql: `INSERT INTO stock_adjustments (company_id, product_id, user_id, user_name, old_stock, new_stock, difference, reason, created_at)
+                  SELECT company_id, id, ?, ?, stock, ?, ROUND(? - stock, 3), 'control_inventario', ? FROM products
+                  WHERE id = ? AND company_id = ? AND ABS(? - stock) >= 0.001`,
+            args: [uid, quien, contado, contado, now, ...p, contado],
+        });
+        stmts.push({
+            sql: `INSERT INTO audit_logs (company_id, user_id, action, entity, details, created_at)
+                  SELECT company_id, ?, 'INVENTORY_CONTROL', 'PRODUCT',
+                         json_object('controlId', ?, 'productId', id, 'productName', name, 'action', 'count', 'via', 'VECI',
+                                     'systemStock', stock, 'countedStock', ?, 'difference', ROUND(? - stock, 3)), ?
+                  FROM products WHERE id = ? AND company_id = ?`,
+            args: [uid, controlId, contado, contado, now, ...p],
+        });
+        // Contar es confirmar el stock: se apaga la marca de "por confirmar".
+        // `updated_at`: así las otras cajas bajan el stock nuevo en su próxima
+        // sincronización liviana, sin esperar a la completa.
+        stmts.push({ sql: 'UPDATE products SET stock = ROUND(?, 3), pending_adjustment = 0, updated_at = ? WHERE id = ? AND company_id = ?', args: [contado, now, ...p] });
+    }
+    try {
+        await turso.batch(stmts, 'write');
+    } catch (e) {
+        await turso.execute({ sql: "UPDATE inventory_controls SET status = 'cancelled', counted_products = 0 WHERE id = ? AND company_id = ?", args: [controlId, companyId] }).catch(() => {});
+        return { success: false, error: `No se pudo aplicar el conteo: ${e.message}` };
+    }
+    const informe = await controlReport(turso, companyId, session, { controlId });
+    return { success: true, controlId, name: nombre, stats: informe.stats, productIds: aContar.map((i) => i.productId) };
+}
+
 async function controlCancel(turso, companyId, session, { controlId }) {
     await turso.execute({
         sql: "UPDATE inventory_controls SET status = 'cancelled', completed_at = ? WHERE id = ? AND company_id = ?",
@@ -461,6 +548,6 @@ async function productProfitReport(turso, companyId, session, { startDate, endDa
 export const inventoryActions = {
     lotsReport, lotsGlobalStats, lotWriteOff, lotWriteOffAll, lossesList, lossesStats,
     controlCreate, controlActive, controlProducts, controlSaveItem, controlRemoveItem,
-    controlComplete, controlCancel, controlReport, controlHistory,
+    controlComplete, controlCancel, controlReport, controlHistory, controlBulk,
     reconciliationData, reconciliationLots, reconcileProduct, productProfitReport,
 };

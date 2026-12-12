@@ -417,6 +417,7 @@ export default async function handler(req, res) {
             case 'controlCancel':
             case 'controlReport':
             case 'controlHistory':
+            case 'controlBulk':
             case 'reconciliationData':
             case 'reconciliationLots':
             case 'reconcileProduct':

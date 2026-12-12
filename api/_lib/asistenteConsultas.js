@@ -219,10 +219,35 @@ export const TEMAS = {
         metricas: { ajustes: 'COUNT(*)', diferencia: 'ROUND(COALESCE(SUM(a.difference), 0), 3)' },
     },
     controles_inventario: {
-        que: 'Conteos de inventario realizados.',
+        que: 'Controles de inventario (la cabecera de cada conteo): nombre, estado, quién lo hizo. «contados» = cuántos productos se contaron, NO cuántos cuadraron; «productos» = los que entraban en el control (en uno General, todo el catálogo). Qué productos cuadraron, faltaron o sobraron está en el tema conteos.',
         desde: 'inventory_controls k', empresa: 'k.company_id', fecha: ['k.created_at', 'utc'],
         campos: { control_id: n('k.id'), nombre: t('k.name'), tipo: t('k.type'), categoria: t('k.category'), estado: t('k.status'), contados: n('k.counted_products'), productos: n('k.total_products'), usuario: t('k.user_name') },
         metricas: { controles: 'COUNT(*)' },
+    },
+    // El renglón de cada producto contado: lo mismo que muestra el «Reporte» del
+    // control. Faltaba (Kevin, 11-dic-2026): el asistente veía la cabecera y no
+    // podía decir qué productos cuadraron. Los criterios son los de controlReport
+    // (inventoryActions.js): cuadra si la diferencia no pasa de 0,001; el valor es
+    // la diferencia por el costo guardado al contar.
+    conteos: {
+        que: 'Cada producto contado en un control de inventario, igual que el Reporte del control: stock del sistema, stock real contado, diferencia y su valor al costo. resultado = Cuadrado, Faltante o Sobrante. Para un control puntual filtra por control (su nombre) o control_id, del tema controles_inventario. El período es el día del control.',
+        desde: 'inventory_control_items ci', empresa: 'k.company_id', fecha: ['k.created_at', 'utc'],
+        joins: { k: 'JOIN inventory_controls k ON k.id = ci.control_id' },
+        campos: {
+            control_id: n('ci.control_id'), control: t('k.name'), producto: t('ci.product_name'), producto_id: n('ci.product_id'), sku: t('ci.product_sku'),
+            sistema: n('ci.system_stock'), stock_real: n('ci.counted_stock'), diferencia: n('ci.difference'), costo: n('ci.cost'),
+            valor_diferencia: n('ROUND(ci.difference * COALESCE(ci.cost, 0))'),
+            resultado: t("CASE WHEN ABS(ci.difference) <= 0.001 THEN 'Cuadrado' WHEN ci.difference < 0 THEN 'Faltante' ELSE 'Sobrante' END"),
+        },
+        metricas: {
+            contados: 'COUNT(*)',
+            cuadrados: 'COUNT(CASE WHEN ABS(ci.difference) <= 0.001 THEN 1 END)',
+            faltantes: 'COUNT(CASE WHEN ci.difference < -0.001 THEN 1 END)',
+            sobrantes: 'COUNT(CASE WHEN ci.difference > 0.001 THEN 1 END)',
+            valor_faltante: suma('CASE WHEN ci.difference < -0.001 THEN -ci.difference * COALESCE(ci.cost, 0) ELSE 0 END'),
+            valor_sobrante: suma('CASE WHEN ci.difference > 0.001 THEN ci.difference * COALESCE(ci.cost, 0) ELSE 0 END'),
+            valor_descuadre: suma('CASE WHEN ABS(ci.difference) > 0.001 THEN ABS(ci.difference) * COALESCE(ci.cost, 0) ELSE 0 END'),
+        },
     },
     categorias: {
         que: 'Categorías y de cuál cuelgan.',

@@ -18,7 +18,7 @@ import { restoDeVenta, estaSaldada } from '../../src/utils/deuda.js';
 import { tienePermiso } from './aiGuards.js';
 import { SIN_TILDES, sinTildes } from './busquedaProductos.js';
 import { resolverLinea, MODO_TOTAL } from '../../src/lib/calculoPedido.js';
-import { cantidadValida } from '../../src/lib/unidades.js';
+import { cantidadValida, esFraccionable } from '../../src/lib/unidades.js';
 
 const UNIDADES = ['Und', 'Kg', 'Caja', 'Lt', 'Mt'];
 const MEDIOS_ABONO = ['Efectivo', 'Tarjeta', 'Transferencia'];
@@ -479,6 +479,111 @@ async function crearProveedor(turso, companyId, session, p) {
     });
 }
 
+// ── Control de inventario ───────────────────────────────────────────────
+//
+// Kevin, 11-dic-2026: «cuádrame los demás productos de Coca Cola en 0, menos los 30
+// que ya cuadré a mano». VECI no podía: solo leía los controles. Esto PREPARA un
+// control de inventario entero; al confirmar se guarda con controlBulk
+// (inventoryActions.js), que deja el mismo rastro que el control hecho a mano.
+
+const MAX_CONTEO = 500;
+const cifra = (v) => new Intl.NumberFormat('es-CL', { maximumFractionDigits: 3 }).format(Number(v) || 0);
+
+async function cuadrarInventario(turso, companyId, session, p, { plata, hoy }) {
+    const sueltos = Array.isArray(p.productos) ? p.productos : [];
+    const excluir = [...new Set((Array.isArray(p.excluirControles) ? p.excluirControles : []).map(Number).filter((n) => n > 0))];
+    // «menos Monster»: productos del grupo que la persona saca a mano de la lista.
+    const sacados = new Set((Array.isArray(p.excluirProductos) ? p.excluirProductos : []).map(Number).filter((n) => n > 0));
+    const proveedor = p.proveedorId ? await proveedorPorId(turso, companyId, p.proveedorId) : null;
+    if (p.proveedorId && !proveedor) return falta(['proveedor (ese no existe)'], { opciones: { proveedores: await listaProveedores(turso, companyId) } });
+    const categoria = texto(p.categoria);
+    const hayGrupo = Boolean(proveedor || categoria);
+    if (!sueltos.length && !hayGrupo) return falta(['qué productos contar: uno por uno con lo que se contó, o todos los de un proveedor o una categoría con lo que quedó en cada uno']);
+    const paraTodos = num(p.contadoParaTodos);
+    // Ojo: null >= 0 da true en JavaScript; un dato que no vino tiene que preguntarse.
+    if (hayGrupo && !(paraTodos !== null && paraTodos >= 0)) return falta(['cuánto quedó contado en cada producto del grupo (por ejemplo 0)']);
+
+    // Todos los del grupo, según la ficha de cada producto (es lo mismo que usa el
+    // control «por proveedor» de la pantalla).
+    let grupo = [];
+    if (hayGrupo) {
+        const conds = ['company_id = ?'];
+        const args = [companyId];
+        if (proveedor) { conds.push(`${SIN_TILDES('supplier')} = ?`); args.push(sinTildes(proveedor.name)); }
+        if (categoria) { conds.push(`${SIN_TILDES('category')} = ?`); args.push(sinTildes(categoria)); }
+        const r = await turso.execute({ sql: `SELECT id, name, sku, unit, stock, cost FROM products WHERE ${conds.join(' AND ')} ORDER BY name LIMIT ${MAX_CONTEO + 1}`, args });
+        grupo = r.rows;
+        if (!grupo.length) return { error: `No hay productos ${proveedor ? `con el proveedor ${proveedor.name}` : ''}${proveedor && categoria ? ' y' : ''}${categoria ? ` en la categoría ${categoria}` : ''}.` };
+    }
+
+    // Los que ya se contaron en otro control y no se tocan.
+    const excluidos = new Set();
+    let nombresControles = [];
+    if (excluir.length) {
+        const marcas = excluir.map(() => '?').join(',');
+        const [items, controles] = await turso.batch([
+            { sql: `SELECT ci.product_id FROM inventory_control_items ci JOIN inventory_controls k ON k.id = ci.control_id WHERE k.company_id = ? AND ci.control_id IN (${marcas})`, args: [companyId, ...excluir] },
+            { sql: `SELECT id, name FROM inventory_controls WHERE company_id = ? AND id IN (${marcas})`, args: [companyId, ...excluir] },
+        ], 'read');
+        if (controles.rows.length !== excluir.length) return { error: 'Uno de los controles para dejar afuera no existe: busca su control_id en el tema controles_inventario.' };
+        items.rows.forEach((x) => excluidos.add(Number(x.product_id)));
+        nombresControles = controles.rows.map((k) => `«${k.name}»`);
+    }
+
+    const fichas = await productosPorId(turso, companyId, sueltos.map((l) => l.productoId));
+    const renglones = new Map();
+    let afuera = 0;
+    let sacadosDelGrupo = 0;
+    for (const f of grupo) {
+        if (excluidos.has(Number(f.id))) { afuera++; continue; }
+        if (sacados.has(Number(f.id))) { sacadosDelGrupo++; continue; }
+        renglones.set(Number(f.id), { f, contado: paraTodos });
+    }
+    // Lo que se nombró uno por uno manda sobre el grupo.
+    for (const l of sueltos) {
+        const f = fichas.get(Number(l.productoId));
+        if (!f) return { error: `No existe el producto con id ${l.productoId}. Búscalo con buscarProducto.` };
+        const contado = num(l.contado);
+        if (!(contado !== null && contado >= 0)) return falta([`cuánto se contó de "${f.name}"`]);
+        if (!esFraccionable(f.unit) && !Number.isInteger(contado)) return falta([`cuánto se contó de "${f.name}" (se cuenta por unidad, sin decimales)`]);
+        renglones.set(Number(f.id), { f, contado });
+    }
+    if (renglones.size > MAX_CONTEO) return { error: `Son más de ${MAX_CONTEO} productos: divídelo en partes (por categoría, por ejemplo).` };
+    if (!renglones.size) return { error: 'No queda ningún producto por contar con lo que se dejó afuera.' };
+
+    const filasConteo = [...renglones.values()].map(({ f, contado }) => {
+        const sistema = Number(f.stock) || 0;
+        const dif = redondo(contado - sistema, 3);
+        return { id: Number(f.id), nombre: f.name, sistema, contado, dif, valor: dif * (Number(f.cost) || 0) };
+    });
+    const cambian = filasConteo.filter((r) => Math.abs(r.dif) >= 0.001).sort((a, b) => Math.abs(b.valor) - Math.abs(a.valor));
+    const faltante = cambian.filter((r) => r.dif < 0).reduce((s, r) => s - r.valor, 0);
+    const sobrante = cambian.filter((r) => r.dif > 0).reduce((s, r) => s + r.valor, 0);
+    const negativos = filasConteo.filter((r) => r.sistema < 0).length;
+    const nombre = texto(p.nombre).slice(0, 120)
+        || `${proveedor ? proveedor.name : categoria || 'Conteo'}${sueltos.length && hayGrupo ? ' y otros' : ''} (VECI, ${hoy || 'hoy'})`;
+    const tipo = sueltos.length ? 'free' : proveedor && !categoria ? 'supplier' : categoria && !proveedor ? 'category' : 'free';
+
+    const avisos = ['Queda como un control de inventario más, con su Reporte, y cada cambio en el historial de ajustes de stock.'];
+    if (hayGrupo) avisos.push(`Toma los productos ${proveedor ? `que en su ficha tienen como proveedor a ${proveedor.name}` : ''}${proveedor && categoria ? ' y ' : ''}${categoria ? `de la categoría ${categoria}` : ''}: revisa la lista antes de confirmar.`);
+    if (negativos) avisos.push(`${negativos} ${negativos === 1 ? 'producto tenía' : 'productos tenían'} stock negativo: queda${negativos === 1 ? '' : 'n'} en lo contado.`);
+    return propuesta({
+        tipo: 'control_inventario', titulo: 'Cuadrar inventario', boton: 'Aplicar el conteo',
+        peligro: cambian.length >= 10,
+        filas: [
+            ['Control', nombre], ['Productos', String(filasConteo.length)],
+            ...(afuera ? [['Quedan afuera', `${afuera}, ya contados en ${nombresControles.join(' y ')}`]] : []),
+            ...(sacadosDelGrupo ? [['Sacados a pedido', String(sacadosDelGrupo)]] : []),
+            ['Cambian de stock', String(cambian.length)], ['Ya estaban bien', String(filasConteo.length - cambian.length)],
+            ['Faltante al costo', plata(faltante)], ['Sobrante al costo', plata(sobrante)],
+        ],
+        // Solo los que cambian, del que más plata mueve al que menos.
+        items: cambian.map((r) => ({ nombre: r.nombre, cambio: `${cifra(r.sistema)} → ${cifra(r.contado)} (${r.dif > 0 ? '+' : ''}${cifra(r.dif)})` })),
+        avisos,
+        datos: { name: nombre, type: tipo, category: tipo === 'supplier' ? proveedor.name : tipo === 'category' ? categoria : null, items: filasConteo.map((r) => ({ productId: r.id, countedStock: r.contado })) },
+    });
+}
+
 // ── Registro ─────────────────────────────────────────────────────────────
 
 const MEDIOS_COMPRA = ['Efectivo', 'Transferencia', 'Tarjeta'];
@@ -565,6 +670,22 @@ export const ACCIONES = {
         permiso: 'clients.manage_payments', preparar: abonoCliente,
         que: 'PREPARA el pago de deuda (abono) de un cliente. Se reparte de la boleta más vieja a la más nueva.',
         params: { clienteId: { type: nulo('number') }, monto: { type: nulo('number') }, medioPago: { type: nulo('string'), description: MEDIOS_ABONO.join(', ') } },
+    },
+    cuadrarInventario: {
+        permiso: 'inventory_control.create', preparar: cuadrarInventario,
+        que: 'PREPARA un control de inventario (cuadrar el stock con lo contado). Productos sueltos con lo que se contó de cada uno, y/o todos los de un proveedor o una categoría con lo que quedó en cada uno (contadoParaTodos, por ejemplo 0). excluirControles deja afuera lo ya contado en esos controles (su control_id sale del tema controles_inventario); excluirProductos saca del grupo los que la persona nombre («menos Monster»: búscalos con buscarProducto). Úsalo para «cuádrame», «déjalos en 0», «conté 12 de…».',
+        params: {
+            nombre: { type: nulo('string'), description: 'Nombre del control. null = uno automático' },
+            productos: {
+                type: 'array', description: 'Productos sueltos con lo contado. Vacío si es solo un grupo.',
+                items: { type: 'object', properties: { productoId: { type: 'number', description: 'id del producto, de buscarProducto' }, contado: { type: 'number', description: 'Stock real contado, en la unidad del producto' } }, required: ['productoId', 'contado'], additionalProperties: false },
+            },
+            proveedorId: { type: nulo('number'), description: 'Todos los productos de este proveedor (según su ficha). null = ninguno' },
+            categoria: { type: nulo('string'), description: 'Todos los productos de esta categoría. null = ninguna' },
+            contadoParaTodos: { type: nulo('number'), description: 'Lo contado en cada producto del proveedor o la categoría. null si son solo sueltos' },
+            excluirControles: { type: 'array', items: { type: 'number' }, description: 'control_id de controles ya hechos: sus productos no se tocan. Vacío = ninguno' },
+            excluirProductos: { type: 'array', items: { type: 'number' }, description: 'id de productos del grupo que no se tocan. Vacío = ninguno' },
+        },
     },
     crearProveedor: {
         permiso: 'suppliers.create', preparar: crearProveedor,

@@ -197,6 +197,29 @@ try {
     await q("INSERT INTO product_daily_profit (company_id,product_id,day,total_quantity,total_revenue,total_cost,total_profit) VALUES ('acme',1,'2026-12-01',10,4500,2800,981), ('acme',1,'2026-10-01',4,1800,1120,392)");
     r = await c('utilidad', { desde: '2026-12-01', hasta: '2026-12-31', agrupar: ['producto'] });
     check('utilidad por producto', r.filas[0].producto === 'Yogur' && r.filas[0].utilidad === 981 && r.filas[0].unidades === 10, JSON.stringify(r.filas));
+
+    // Qué productos cuadraron en un control (Kevin, 11-dic-2026: VECI veía la
+    // cabecera «30 contados» y lo leía como 30 cuadrados). Renglones del Reporte
+    // real: Coca Cola 591 14→13, Benedictino 11→21, Coca Cola 1Lt 255→33, más uno
+    // que cuadra. El control de la otra empresa se llama igual y no debe aparecer.
+    await q("INSERT INTO inventory_controls (id, company_id, user_id, user_name, name, type, status, total_products, counted_products, started_at, created_at) VALUES (50, 'acme', 1, 'Kevin', 'General', 'general', 'completed', 4378, 4, '2026-12-11T18:29:00.000Z', '2026-12-11T18:29:00.000Z'), (51, 'otra', 1, 'X', 'General', 'general', 'completed', 10, 1, '2026-12-11T18:29:00.000Z', '2026-12-11T18:29:00.000Z')");
+    await q(`INSERT INTO inventory_control_items (control_id, product_id, product_name, product_sku, system_stock, counted_stock, difference, cost, counted_at) VALUES
+        (50, 1, 'Coca Cola 591cc', '7801610000571', 14, 13, -1, 1083, '2026-12-11T18:30:00.000Z'),
+        (50, 2, 'Benedictino Sin Gas 500cc', '7802820441000', 11, 21, 10, 636, '2026-12-11T18:31:00.000Z'),
+        (50, 3, 'Coca Cola 1Lt', '7801610001042', 255, 33, -222, 833, '2026-12-11T18:32:00.000Z'),
+        (50, 4, 'Agua Cuadrada', '1', 5, 5, 0, 500, '2026-12-11T18:33:00.000Z'),
+        (51, 9, 'De otra', '9', 1, 7, 6, 1000, '2026-12-11T18:33:00.000Z')`);
+    r = await c('conteos', { filtros: [{ campo: 'control', operador: 'igual', valor: 'General' }] });
+    check('conteo: 4 contados, 1 cuadrado, 2 faltantes, 1 sobrante (sin la otra empresa)',
+        r.totales.contados === 4 && r.totales.cuadrados === 1 && r.totales.faltantes === 2 && r.totales.sobrantes === 1, JSON.stringify(r.totales));
+    check('conteo: falta $185.009 y sobra $6.360, como el Reporte',
+        r.totales.valor_faltante === 1083 + 222 * 833 && r.totales.valor_sobrante === 6360 && r.totales.valor_descuadre === 1083 + 222 * 833 + 6360, JSON.stringify(r.totales));
+    r = await c('conteos', { filtros: [{ campo: 'resultado', operador: 'igual', valor: 'Cuadrado' }] });
+    check('conteo: los cuadrados por nombre', r.filas.length === 1 && r.filas[0].producto === 'Agua Cuadrada' && r.filas[0].stock_real === 5, JSON.stringify(r.filas));
+    r = await c('conteos', { agrupar: ['resultado'] });
+    check('conteo: agrupado por resultado', JSON.stringify(r.filas.map((x) => [x.resultado, x.contados]).sort()) === '[["Cuadrado",1],["Faltante",2],["Sobrante",1]]', JSON.stringify(r.filas));
+    r = await c('conteos', { desde: '2026-12-11', hasta: '2026-12-11', ordenar: 'valor_diferencia', ascendente: true });
+    check('conteo: del día, el peor faltante primero', r.filas[0].producto === 'Coca Cola 1Lt' && r.filas[0].valor_diferencia === -184926 && r.filas.length === 4, JSON.stringify(r.filas.map((x) => x.producto)));
     const f = await fichaProducto(db, 'acme', { productoId: 1 }, { hoy: HOY });
     check('ficha: 10 en 30 días, 14 desde el inicio, con la primera y la última venta', f.ventas.unidades_30_dias === 10 && f.ventas.unidades_desde_el_inicio === 14 && f.ventas.primera_venta === '2026-10-01' && f.ventas.ultima_venta === '2026-12-01', JSON.stringify(f.ventas));
     check('ficha de un producto de otra empresa: no', Boolean((await fichaProducto(db, 'acme', { productoId: 3 }, { hoy: HOY })).error));

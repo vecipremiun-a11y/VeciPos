@@ -10,6 +10,7 @@ import { formatInCompanyTime } from '../lib/dateHelpers';
 import AsistentePanel from '../components/AsistentePanel';
 import { llamarVeci, hayVozVeci } from '../lib/veciConexion';
 import { escucharNombre, hayManosLibres } from '../lib/despertarVeci';
+import { bloquesDeTexto, signo } from '../lib/textoVeci';
 
 // VECI, la asistente: preguntarle al negocio en castellano, escribiendo o hablando.
 //
@@ -109,6 +110,61 @@ const reloj = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStar
 // La IA marca lo importante entre **asteriscos**. Solo eso: nada de HTML suyo.
 const conNegrita = (texto) => String(texto).split(/\*\*(.+?)\*\*/g)
     .map((parte, i) => (i % 2 ? <strong key={i}>{parte}</strong> : parte));
+
+const COLOR_SIGNO = { menos: 'text-red-400', mas: 'text-emerald-400' };
+const ALINEAR = { derecha: 'text-right', centro: 'text-center', izquierda: 'text-left' };
+
+/**
+ * Lo que escribe VECI, dibujado: títulos, tablas de verdad (que se deslizan a lo ancho
+ * en el celular), listas y separadores. Kevin, 11-dic-2026: los informes salían como
+ * texto crudo con barras. Las cifras con signo se pintan: rojo lo que falta, verde lo
+ * que sobra. Ver src/lib/textoVeci.js.
+ */
+function TextoVeci({ texto }) {
+    return bloquesDeTexto(texto).map((b, i) => {
+        if (b.tipo === 'titulo') {
+            const tam = b.nivel <= 1 ? 'text-base' : b.nivel === 2 ? 'text-[15px]' : 'text-sm';
+            return <p key={i} className={`${tam} font-bold mt-3 mb-1 first:mt-0`}>{conNegrita(b.texto)}</p>;
+        }
+        if (b.tipo === 'raya') return <hr key={i} className="my-3 border-[var(--glass-border)]" />;
+        if (b.tipo === 'lista') {
+            return (
+                <ul key={i} className="my-1 space-y-0.5 list-disc pl-5 whitespace-normal">
+                    {b.items.map((it, j) => <li key={j}>{conNegrita(it)}</li>)}
+                </ul>
+            );
+        }
+        if (b.tipo === 'tabla') {
+            const col = (j) => ALINEAR[b.alinear[j]] || 'text-left';
+            const celda = (v, j) => {
+                const pinta = b.alinear[j] === 'derecha' ? COLOR_SIGNO[signo(v)] : '';
+                // Los nombres con un ancho mínimo: en el celular quedan en dos líneas y no en
+                // cuatro, y la tabla se desliza a lo ancho.
+                return `px-2.5 py-1.5 ${col(j)} ${b.alinear[j] === 'derecha' ? 'whitespace-nowrap tabular-nums' : 'min-w-[8.5rem]'} ${pinta || ''}`;
+            };
+            return (
+                <div key={i} data-prueba="tabla-veci" className="my-2 -mx-1 overflow-x-auto rounded-lg border border-[var(--glass-border)] whitespace-normal">
+                    <table className="w-full text-xs border-collapse">
+                        {b.encabezado && (
+                            <thead className="bg-black/20 text-[var(--color-text-muted)]">
+                                <tr>{b.encabezado.map((h, j) => <th key={j} className={`px-2.5 py-1.5 font-semibold whitespace-nowrap ${col(j)}`}>{conNegrita(h)}</th>)}</tr>
+                            </thead>
+                        )}
+                        <tbody>
+                            {b.filas.map((f, k) => (
+                                <tr key={k} className="border-t border-[var(--glass-border)]">
+                                    {f.map((v, j) => <td key={j} className={celda(v, j)}>{conNegrita(v)}</td>)}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+        return <p key={i} className="my-1 first:mt-0 last:mb-0">{conNegrita(b.texto)}</p>;
+    });
+}
+const conTabla = (texto) => bloquesDeTexto(texto).some((b) => b.tipo === 'tabla');
 
 // ── Conversaciones guardadas (Fase 2) ────────────────────────────────────
 //
@@ -941,7 +997,7 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
 
                 {mensajes.map((m, i) => (
                     <div key={i} data-rol={m.rol} data-voz={m.voz ? '1' : undefined} className={`flex ${m.rol === 'user' ? 'justify-end' : 'justify-start'}`}>
-                        <div className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                        <div className={`${m.rol === 'ia' && !m.pendiente && conTabla(m.texto) ? 'w-full max-w-full min-w-0' : 'max-w-[85%]'} rounded-xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words ${
                             m.rol === 'user'
                                 ? 'bg-[var(--color-primary)] text-[var(--color-on-primary)] font-medium'
                                 : m.rol === 'error'
@@ -964,7 +1020,7 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
                             {m.voz && m.rol === 'user' && <Mic size={12} className="inline mr-1 -mt-0.5 opacity-70" aria-label="Lo dijo hablando" />}
                             {m.pendiente
                                 ? <span className="animate-pulse">…</span>
-                                : m.rol === 'ia' ? conNegrita(m.texto) : m.texto}
+                                : m.rol === 'ia' ? <TextoVeci texto={m.texto} /> : m.texto}
                             {m.reportes?.length > 0 && (
                                 <div className="mt-2 pt-2 border-t border-[var(--glass-border)] text-[11px] text-[var(--color-text-muted)]">
                                     Consultó: {m.reportes.join(', ')}
@@ -1039,12 +1095,16 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
                         </div>
                     )}
 
+                    {/* Con muchos renglones (un conteo de 131 productos) la lista se
+                        desliza dentro de la tarjeta y el botón sigue a la vista. */}
                     {propuesta.items?.length > 0 && (
-                        <div className="rounded-lg overflow-hidden border border-[var(--glass-border)]">
+                        <div data-prueba="propuesta-items" className="rounded-lg overflow-y-auto max-h-72 border border-[var(--glass-border)]">
                             {propuesta.items.map((it, i) => (
                                 <div key={i} className={`flex items-baseline gap-2 px-2.5 py-1.5 text-xs ${i % 2 ? 'bg-[var(--glass-bg)]' : ''}`}>
                                     <span className="flex-1 min-w-0 break-words text-[var(--color-text)]">{it.nombre}</span>
-                                    <span className="shrink-0 text-right text-[var(--color-text-muted)]">{it.cantidad} × {it.costo}{it.total ? <> = <b className="text-[var(--color-text)]">{it.total}</b></> : null}</span>
+                                    {it.cambio
+                                        ? <span className="shrink-0 text-right tabular-nums text-[var(--color-text-muted)]">{it.cambio}</span>
+                                        : <span className="shrink-0 text-right text-[var(--color-text-muted)]">{it.cantidad} × {it.costo}{it.total ? <> = <b className="text-[var(--color-text)]">{it.total}</b></> : null}</span>}
                                 </div>
                             ))}
                         </div>
