@@ -7,7 +7,7 @@ import { nombreDeEmpresa } from '../lib/nombreFantasia';
 
 const CompanySwitcher = () => {
     // FASE 10 · useShallow → aislamos re-renders del store global.
-    const { availableCompanies, activeCompanyId, setActiveCompanyId, currentUser, companyFantasyNames } = useStore(
+    const { availableCompanies, activeCompanyId, setActiveCompanyId, currentUser, companyFantasyNames, fetchUserCompanies } = useStore(
         useShallow(s => ({
             availableCompanies: s.availableCompanies,
             activeCompanyId: s.activeCompanyId,
@@ -15,11 +15,22 @@ const CompanySwitcher = () => {
             currentUser: s.currentUser,
             // Nombre de fantasía (migración 0039): distingue una empresa de otra.
             companyFantasyNames: s.companyFantasyNames,
+            fetchUserCompanies: s.fetchUserCompanies,
         }))
     );
     const [isOpen, setIsOpen] = useState(false);
     const dropdownRef = useRef(null);
     const navigate = useNavigate();
+
+    // La lista de empresas se guardaba solo al iniciar sesión: una sucursal
+    // creada o pagada después no aparecía hasta cerrar sesión. Se refresca al
+    // abrir la app (también para quien hoy tiene una sola empresa y por eso no
+    // ve el desplegable) y cada vez que se despliega. Es una consulta chica; si
+    // falla, se queda la lista que había.
+    const userId = currentUser?.id;
+    useEffect(() => {
+        if (userId) fetchUserCompanies();
+    }, [userId, fetchUserCompanies]);
 
     const currentCompany = availableCompanies.find(c => c.id === activeCompanyId) || { name: 'Empresa', id: 'default' };
 
@@ -61,7 +72,10 @@ const CompanySwitcher = () => {
     return (
         <div className="relative" ref={dropdownRef}>
             <button
-                onClick={() => setIsOpen(!isOpen)}
+                onClick={() => {
+                    if (!isOpen) fetchUserCompanies();
+                    setIsOpen(!isOpen);
+                }}
                 className="flex items-center gap-2 px-2 sm:px-3 py-1.5 bg-white/5 hover:bg-white/10 rounded-full border border-white/10 transition-all text-sm group"
             >
                 <div className="p-1 bg-indigo-500/20 rounded-full text-indigo-400 shrink-0">

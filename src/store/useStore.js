@@ -165,6 +165,9 @@ async function reportRows(companyId, name, params = {}, queryIndex = 0) {
 }
 
 let fetchInProgress = false;
+// Para qué empresa corre la carga en curso, y su turno (ver fetchInitialData).
+let fetchEmpresa = null;
+let fetchTurno = 0;
 
 // ¿El POS está sin internet AHORA?
 //
@@ -580,15 +583,29 @@ export const useStore = create(persist((set, get) => ({
     // Actions
     // Server-side (scope de sesión: empresas del usuario autenticado). userId se
     // ignora — el servidor usa el uid de la cookie firmada. Ver bootstrapActions.js
+    //
+    // Lo llama también el selector de empresa al abrir la app y al desplegarse:
+    // la lista se guardaba solo al iniciar sesión, así que una sucursal nueva no
+    // aparecía hasta cerrar sesión (Kevin, 12-dic-2026: pagó «veci 2», quedó
+    // activa y el selector seguía mostrando solo la principal).
     fetchUserCompanies: async () => {
         try {
             const r = await userApiCall('userCompanies', {});
-            const companies = r?.success ? (r.companies || []) : [];
+            // Sin respuesta (sin internet, servidor caído) se queda la lista que
+            // había. Antes se vaciaba y el selector perdía todas las empresas.
+            if (!r?.success || !Array.isArray(r.companies)) return get().availableCompanies;
+            const { activeCompanyId, availableCompanies } = get();
+            const companies = [...r.companies];
+            // La empresa en uso no se borra del selector aunque el servidor ya no
+            // la liste (por ejemplo, quedó pendiente de pago): sigue trabajando en
+            // ella hasta cambiarse o volver a entrar.
+            const activa = availableCompanies.find(c => c.id === activeCompanyId);
+            if (activa && !companies.some(c => c.id === activeCompanyId)) companies.unshift(activa);
             set({ availableCompanies: companies });
             return companies;
         } catch (e) {
             console.error("Fetch user companies error", e);
-            return [];
+            return get().availableCompanies;
         }
     },
 
@@ -667,6 +684,9 @@ export const useStore = create(persist((set, get) => ({
         // Reload data (incluye permisos y módulos en el batch)
         await fetchInitialData();
 
+        // Mientras cargaba se cambió otra vez de empresa: el resto lo hace ese cambio.
+        if (get().activeCompanyId !== companyId) return { success: true };
+
         // Sincronizar catálogo a IndexedDB local en background (no bloquear UI).
         // INCREMENTAL: la 1ª vez por empresa baja todo (fallback a full); los siguientes
         // cambios solo traen filas con updated_at más nuevo → cambio casi instantáneo.
@@ -688,11 +708,23 @@ export const useStore = create(persist((set, get) => ({
     },
 
     fetchInitialData: async () => {
-        if (fetchInProgress) {
+        // Una carga repetida para la MISMA empresa se salta; para OTRA empresa, no.
+        //
+        // El 12-dic-2026 Kevin pasó de la principal a «veci 2» y volvió antes de
+        // que «veci 2» terminara de cargar. La carga de la principal se saltaba
+        // («ya hay una en curso») y la respuesta de «veci 2», al llegar, quedaba
+        // puesta en la principal: sin sus complementos del Marketplace, y con los
+        // permisos, clientes, categorías y medios de pago de la otra sucursal.
+        // Ahora la carga nueva corre igual, y la vieja descarta lo que trae
+        // (ver la revisión después del `bootstrap`).
+        const empresaAlEntrar = get().activeCompanyId;
+        if (fetchInProgress && fetchEmpresa === empresaAlEntrar) {
             console.log('⚠️ fetchInitialData already in progress, skipping duplicate call');
             return;
         }
         fetchInProgress = true;
+        fetchEmpresa = empresaAlEntrar;
+        const miTurno = ++fetchTurno;
         console.time('⏱️ fetchInitialData');
         set({ isLoading: true, error: null });
 
@@ -738,7 +770,7 @@ export const useStore = create(persist((set, get) => ({
                 console.error('❌ Error bootstrap offline:', e);
                 set({ isLoading: false, error: 'No se pudo cargar catálogo offline' });
             } finally {
-                fetchInProgress = false;
+                if (miTurno === fetchTurno) fetchInProgress = false;
                 console.timeEnd('⏱️ fetchInitialData');
             }
             return;
@@ -816,6 +848,12 @@ export const useStore = create(persist((set, get) => ({
             console.time('⏱️ BatchFetch');
             const boot = await userApiCall('bootstrap', { companyId: activeCompanyId });
             console.timeEnd('⏱️ BatchFetch');
+            // Mientras esperaba se cambió de empresa: esto es de la anterior y no
+            // se pone. La carga de la empresa nueva ya está corriendo.
+            if (miTurno !== fetchTurno || get().activeCompanyId !== activeCompanyId) {
+                console.warn(`⚠️ fetchInitialData: llegó lo de ${activeCompanyId} pero ya se está en ${get().activeCompanyId}; se descarta.`);
+                return;
+            }
             if (!boot?.success) throw new Error(boot?.error || 'Error cargando datos iniciales');
 
             console.log('👥 Loaded users:', boot.users.length);
@@ -867,10 +905,13 @@ export const useStore = create(persist((set, get) => ({
             console.log('✅ fetchInitialData COMPLETE');
         } catch (error) {
             console.error("Failed to fetch data:", error);
-            set({ error: error.message });
+            if (miTurno === fetchTurno) set({ error: error.message });
         } finally {
-            fetchInProgress = false;
-            set({ isLoading: false });
+            // Si ya corre la carga de otra empresa, el cierre es de ella.
+            if (miTurno === fetchTurno) {
+                fetchInProgress = false;
+                set({ isLoading: false });
+            }
         }
     },
 
@@ -6316,6 +6357,9 @@ export const useStore = create(persist((set, get) => ({
         const { activeCompanyId } = get();
         if (!activeCompanyId) return [];
         const r = await userApiCall('appList', { companyId: activeCompanyId });
+        // Se cambió de empresa mientras tanto (el Marketplace los pide al abrirse):
+        // estos complementos son de la anterior y no se ponen.
+        if (get().activeCompanyId !== activeCompanyId) return get().companyApps;
         const apps = r?.success ? (r.apps || []) : [];
         set({ companyApps: apps });
         return apps;
