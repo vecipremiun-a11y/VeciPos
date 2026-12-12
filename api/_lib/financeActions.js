@@ -438,6 +438,41 @@ export async function summarizeFinancials(turso, companyId, startDate, endDate) 
     };
 }
 
+// Lo que de verdad salió cada día del mes (Kevin, 9-dic-2026): «los gastos no
+// son así: el día 3 pago el arriendo y el 1 y el 2 no tengo gastos». Para el
+// gráfico «Con fechas reales» del Resumen: la utilidad bruta de cada día suma y
+// cada pago resta el día en que se hizo.
+//   - gastos y cuentas mensuales pagados, por su fecha de pago;
+//   - adelantos de sueldo, por su fecha.
+// (payroll_payments no: ninguna pantalla lo usa y no tiene índice por empresa.)
+// Las compras a proveedores no van: su costo ya está restado en la utilidad bruta.
+async function pagosDelMes(turso, companyId, desde, hasta) {
+    const [gastos, adelantos] = await turso.batch([
+        {
+            sql: `SELECT substr(COALESCE(e.paid_at, e.expense_date), 1, 10) dia, e.description, e.amount,
+                         e.recurring_expense_id, c.name category_name
+                  FROM business_expenses e LEFT JOIN expense_categories c ON c.id = e.category_id
+                  WHERE e.company_id = ? AND e.status = 'paid'
+                    AND substr(COALESCE(e.paid_at, e.expense_date), 1, 10) BETWEEN ? AND ?`,
+            args: [companyId, desde, hasta],
+        },
+        {
+            sql: `SELECT substr(sa.advance_date, 1, 10) dia, sa.amount, COALESCE(u.name, u.username) quien
+                  FROM salary_advances sa LEFT JOIN users u ON u.id = sa.user_id
+                  WHERE sa.company_id = ? AND substr(sa.advance_date, 1, 10) BETWEEN ? AND ?`,
+            args: [companyId, desde, hasta],
+        },
+    ], 'read');
+    const pagos = [
+        ...gastos.rows.map((row) => ({
+            dia: row.dia, texto: row.description, monto: asNumber(row.amount),
+            tipo: row.recurring_expense_id ? 'cuenta' : 'gasto', categoria: row.category_name || null,
+        })),
+        ...adelantos.rows.map((row) => ({ dia: row.dia, texto: `Adelanto · ${row.quien || 'Personal'}`, monto: asNumber(row.amount), tipo: 'adelanto', categoria: null })),
+    ].filter((x) => x.monto > 0);
+    return pagos.sort((a, b) => a.dia.localeCompare(b.dia) || b.monto - a.monto);
+}
+
 async function financeBootstrap(turso, companyId, session, { startDate, endDate }) {
     await seedCategories(turso, companyId);
     const startText = dateOnly(startDate);
@@ -446,7 +481,7 @@ async function financeBootstrap(turso, companyId, session, { startDate, endDate 
     const firstOpenPeriod = shiftPeriod(periodKey, -UNPAID_MONTHS_BACK);
     const prev = previousMonthRange(startText);
 
-    const [categories, expenses, recurring, summary, previousSummary, dailyProfit, dailyOneOff, pendingExpenses, linkedPayments, funds] = await Promise.all([
+    const [categories, expenses, recurring, summary, previousSummary, dailyProfit, dailyOneOff, pendingExpenses, linkedPayments, funds, pagos] = await Promise.all([
         turso.execute({
             sql: 'SELECT * FROM expense_categories WHERE company_id = ? AND active = 1 ORDER BY name',
             args: [companyId],
@@ -494,6 +529,7 @@ async function financeBootstrap(turso, companyId, session, { startDate, endDate 
             args: [companyId, firstOpenPeriod, periodKey],
         }),
         loadFunds(turso, companyId),
+        pagosDelMes(turso, companyId, startText, endText),
     ]);
 
     const oneOffByDay = new Map(dailyOneOff.rows.map(row => [row.day, asNumber(row.amount)]));
@@ -524,6 +560,8 @@ async function financeBootstrap(turso, companyId, session, { startDate, endDate 
         summary,
         previousSummary,
         dailySeries,
+        // Pagos reales del mes, por día (gráfico «Con fechas reales»).
+        pagos,
         obligations,
         // null = la base todavía no tiene fondos (migración 0041).
         funds,

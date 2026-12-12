@@ -4,7 +4,7 @@ import {
     Edit3, Gauge, Plus, Receipt, RefreshCw, Trash2, TrendingDown, TrendingUp, WalletCards, X
 } from 'lucide-react';
 import {
-    Bar, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis
+    Bar, CartesianGrid, ComposedChart, Legend, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis
 } from 'recharts';
 import * as XLSX from 'xlsx';
 import { useStore } from '../store/useStore';
@@ -58,6 +58,30 @@ const emptyRecurring = () => ({
 });
 
 const money = (value, currency) => formatCurrency(Number(value) || 0, currency);
+
+// Eje de los gráficos: 1.500.000 → 1,5M · 450.000 → 450k.
+const compacto = (value) => {
+    const n = Number(value) || 0;
+    if (Math.abs(n) >= 1e6) return `${(n / 1e6).toLocaleString('es-CL', { maximumFractionDigits: 1 })}M`;
+    if (Math.abs(n) >= 1e3) return `${Math.round(n / 1e3)}k`;
+    return String(Math.round(n));
+};
+
+// Detalle de un día en «Con fechas reales»: lo que entró, cada pago y lo que quedó.
+function TooltipReal({ active, payload, label, currency }) {
+    const fila = active && payload?.length ? payload[0].payload : null;
+    if (!fila || fila.queda === undefined) return null;
+    return (
+        <div className="rounded-lg border border-white/10 bg-black/90 p-3 text-xs text-white space-y-1 max-w-[260px]">
+            <p className="font-bold">Día {label}</p>
+            <p className="text-cyan-300">Utilidad bruta: {money(fila.utilidad, currency)}</p>
+            {fila.lista.map((p, i) => (
+                <p key={i} className="text-red-300">− {p.texto}: {money(p.monto, currency)}</p>
+            ))}
+            <p className={`font-bold ${fila.queda >= 0 ? 'text-green-300' : 'text-red-300'}`}>Te va quedando: {money(fila.queda, currency)}</p>
+        </div>
+    );
+}
 
 // 2026-11-09 → 09-11-2026
 const fechaCorta = (iso) => {
@@ -144,7 +168,7 @@ export default function Administration() {
     const [tab, setTab] = useState('summary');
     const [data, setData] = useState({
         categories: [], expenses: [], recurring: [], summary: null,
-        previousSummary: null, dailySeries: [], obligations: [], fixedCosts: null,
+        previousSummary: null, dailySeries: [], pagos: [], obligations: [], fixedCosts: null,
         // null = la base todavía no tiene fondos (migración 0041): no se muestran.
         funds: null,
     });
@@ -159,6 +183,7 @@ export default function Administration() {
     const [fondoAbierto, setFondoAbierto] = useState(null);
     const [movimientos, setMovimientos] = useState(null);
     const [categoryName, setCategoryName] = useState('');
+    const [vistaEvolucion, setVistaEvolucion] = useState('real');
 
     // silencioso: refresca sin la rueda (Fondos, después de guardar): si no, la
     // pestaña se desmonta y se pierde lo que se estaba mirando.
@@ -180,6 +205,7 @@ export default function Administration() {
                 summary: result.summary || null,
                 previousSummary: result.previousSummary || null,
                 dailySeries: result.dailySeries || [],
+                pagos: Array.isArray(result.pagos) ? result.pagos : [],
                 obligations: result.obligations || [],
                 fixedCosts: result.fixedCosts || null,
                 funds: Array.isArray(result.funds) ? result.funds : null,
@@ -260,6 +286,59 @@ export default function Administration() {
         }
         return rows;
     }, [data.dailySeries, breakEven, month]);
+
+    // «Con fechas reales» (Kevin, 9-dic-2026): «el día 3 pago el arriendo; el 1 y
+    // el 2 no tengo gastos». La utilidad bruta de cada día suma y cada pago resta
+    // el día en que se hizo, no repartido en el mes. Llega hasta hoy.
+    const realData = useMemo(() => {
+        if (!breakEven || breakEven.elapsedDays <= 0) return null;
+        const utilidadDia = new Map(data.dailySeries.map(item => [item.day, item.grossProfit || 0]));
+        const pagosDia = new Map();
+        for (const p of data.pagos) pagosDia.set(p.dia, [...(pagosDia.get(p.dia) || []), p]);
+        const rows = [];
+        const dias = [];
+        let utilidad = 0;
+        let pagado = 0;
+        for (let dayNum = 1; dayNum <= breakEven.daysInMonth; dayNum += 1) {
+            if (dayNum > breakEven.elapsedDays) {
+                rows.push({ name: String(dayNum) });
+                continue;
+            }
+            const key = `${month}-${String(dayNum).padStart(2, '0')}`;
+            const lista = pagosDia.get(key) || [];
+            const util = utilidadDia.get(key) || 0;
+            const pagos = lista.reduce((acc, p) => acc + p.monto, 0);
+            utilidad += util;
+            pagado += pagos;
+            const queda = utilidad - pagado;
+            rows.push({ name: String(dayNum), utilidad: Math.round(util), pagos: -Math.round(pagos), queda: Math.round(queda), lista });
+            if (lista.length) dias.push({ dia: dayNum, lista, queda });
+        }
+        return { rows, dias, utilidad, pagado, queda: utilidad - pagado };
+    }, [breakEven, data.dailySeries, data.pagos, month]);
+
+    // Lo que falta pagar en el mes en curso: lo que vence este mes y los sueldos
+    // que estima Personal, menos lo que ya se pagó de sueldos (adelantos y gastos
+    // de Remuneraciones) o ya está anotado por pagar. Lo atrasado de meses
+    // anteriores se avisa aparte: puede ser algo pagado por fuera sin anotar.
+    const faltaPagar = useMemo(() => {
+        if (!breakEven || !data.summary || month !== currentMonth()) return null;
+        const { start, end } = monthRange(month);
+        const hoy = today();
+        const delMes = data.obligations.filter(o => o.dueDate && o.dueDate >= start && o.dueDate <= end);
+        const atrasadas = data.obligations.filter(o => o.dueDate && o.dueDate < start);
+        const esSueldo = (categoria) => sinTildes(categoria) === 'remuneraciones';
+        const sueldosPagados = data.pagos.filter(p => p.tipo === 'adelanto' || esSueldo(p.categoria)).reduce((acc, p) => acc + p.monto, 0);
+        const sueldosAnotados = delMes.filter(o => esSueldo(o.categoryName)).reduce((acc, o) => acc + (Number(o.amount) || 0), 0);
+        const sueldos = Math.max(0, (data.summary.payrollExpense || 0) - sueldosPagados - sueldosAnotados);
+        const items = delMes.map(o => ({ texto: o.description, fecha: o.dueDate, monto: Number(o.amount) || 0, vencida: o.dueDate < hoy }));
+        if (sueldos >= 1) items.push({ texto: 'Sueldos del mes (estimado de Personal)', fecha: null, monto: sueldos, vencida: false });
+        return {
+            items,
+            total: items.reduce((acc, item) => acc + item.monto, 0),
+            atrasadas: { cantidad: atrasadas.length, total: atrasadas.reduce((acc, o) => acc + (Number(o.amount) || 0), 0) },
+        };
+    }, [breakEven, data.summary, data.obligations, data.pagos, month]);
 
     const obligationsTotal = useMemo(
         () => data.obligations.reduce((acc, item) => acc + (Number(item.amount) || 0), 0),
@@ -385,6 +464,13 @@ export default function Administration() {
     }, [fondoAbierto, data.funds, activeCompanyId]);
 
     const summary = data.summary;
+    // «Con fechas reales» desde el primer día del mes; «Repartido en el mes» si hay
+    // costos fijos que repartir. Un mes futuro solo tiene la segunda.
+    const vistasEvolucion = [
+        ...(realData ? ['real'] : []),
+        ...(chartData.length > 0 && breakEven?.monthlyFixed > 0 ? ['repartido'] : []),
+    ];
+    const vista = vistasEvolucion.includes(vistaEvolucion) ? vistaEvolucion : vistasEvolucion[0];
 
     return (
         <div className="space-y-6">
@@ -519,30 +605,149 @@ export default function Administration() {
                                 </div>
                             )}
 
-                            {chartData.length > 0 && breakEven?.monthlyFixed > 0 && (
+                            {vistasEvolucion.length > 0 && (
                                 <div className="glass-card p-5">
-                                    <h2 className="font-semibold text-[var(--color-text)] mb-1">Evolución diaria</h2>
-                                    <p className="text-xs text-[var(--color-text-muted)] mb-4">
-                                        Donde la utilidad bruta acumulada cruza la línea de costos fijos, ya cubriste el mes.
-                                    </p>
-                                    <div className="h-[320px]">
-                                        <ResponsiveContainer width="100%" height="100%">
-                                            <ComposedChart data={chartData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
-                                                <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" />
-                                                <XAxis dataKey="name" stroke="#888" tick={{ fill: '#888', fontSize: 11 }} />
-                                                <YAxis stroke="#888" tick={{ fill: '#888', fontSize: 11 }} />
-                                                <Tooltip
-                                                    contentStyle={{ backgroundColor: 'rgba(0,0,0,0.9)', borderColor: 'rgba(255,255,255,0.1)', color: '#fff' }}
-                                                    formatter={(value, name) => [money(value, currentCurrency), name]}
-                                                    labelFormatter={label => `Día ${label}`}
-                                                />
-                                                <Legend wrapperStyle={{ fontSize: 12 }} />
-                                                <Bar dataKey="ventas" name="Ventas del día" fill="var(--color-primary)" fillOpacity={0.35} radius={[3, 3, 0, 0]} />
-                                                <Line type="monotone" dataKey="utilidadAcum" name="Utilidad bruta acumulada" stroke="#22d3ee" strokeWidth={3} dot={false} />
-                                                <Line type="monotone" dataKey="fijoAcum" name="Costos fijos acumulados" stroke="#f87171" strokeWidth={2} strokeDasharray="6 4" dot={false} />
-                                            </ComposedChart>
-                                        </ResponsiveContainer>
+                                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 mb-4">
+                                        <div className="min-w-0">
+                                            <h2 className="font-semibold text-[var(--color-text)] mb-1">Evolución diaria</h2>
+                                            <p className="text-xs text-[var(--color-text-muted)]">
+                                                {vista === 'real'
+                                                    ? 'La utilidad bruta de cada día suma y cada pago resta el día en que se hizo. Las compras a proveedores no restan: su costo ya está descontado en la utilidad bruta.'
+                                                    : 'Donde la utilidad bruta acumulada cruza la línea de costos fijos, ya cubriste el mes.'}
+                                            </p>
+                                        </div>
+                                        {vistasEvolucion.length > 1 && (
+                                            <div className="flex shrink-0 self-start rounded-lg border border-[var(--glass-border)] p-0.5">
+                                                {[['real', 'Con fechas reales'], ['repartido', 'Repartido en el mes']].map(([id, label]) => (
+                                                    <button
+                                                        key={id}
+                                                        data-prueba={`vista-${id}`}
+                                                        onClick={() => setVistaEvolucion(id)}
+                                                        className={`px-3 py-2 text-xs rounded-md whitespace-nowrap ${vista === id ? 'bg-[var(--color-primary)] text-black font-bold' : 'text-[var(--color-text-muted)]'}`}
+                                                    >
+                                                        {label}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
                                     </div>
+                                    {vista === 'real' ? (
+                                        <>
+                                            <div className="h-[320px]" data-prueba="grafico-real">
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <ComposedChart data={realData.rows} stackOffset="sign" margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
+                                                        <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" />
+                                                        <XAxis dataKey="name" stroke="#888" tick={{ fill: '#888', fontSize: 11 }} />
+                                                        <YAxis stroke="#888" tick={{ fill: '#888', fontSize: 11 }} tickFormatter={compacto} width={48} />
+                                                        <ReferenceLine y={0} stroke="#888" />
+                                                        <Tooltip content={<TooltipReal currency={currentCurrency} />} />
+                                                        <Legend wrapperStyle={{ fontSize: 12 }} />
+                                                        <Bar dataKey="utilidad" name="Utilidad bruta del día" stackId="dia" fill="#22d3ee" fillOpacity={0.45} />
+                                                        <Bar dataKey="pagos" name="Pagos del día" stackId="dia" fill="#f87171" fillOpacity={0.85} />
+                                                        <Line type="linear" dataKey="queda" name="Te va quedando" stroke="#4ade80" strokeWidth={3} dot={false} />
+                                                    </ComposedChart>
+                                                </ResponsiveContainer>
+                                            </div>
+                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
+                                                {[
+                                                    [breakEven.elapsedDays < breakEven.daysInMonth ? 'Utilidad bruta hasta hoy' : 'Utilidad bruta del mes', money(realData.utilidad, currentCurrency), 'text-cyan-400'],
+                                                    ['Pagado en el mes', money(realData.pagado, currentCurrency), 'text-red-400'],
+                                                    ['Te queda', money(realData.queda, currentCurrency), realData.queda >= 0 ? 'text-green-400' : 'text-red-400'],
+                                                ].map(([titulo, valor, tono]) => (
+                                                    <div key={titulo} className="rounded-xl border border-[var(--glass-border)] p-3">
+                                                        <p className="text-xs text-[var(--color-text-muted)]">{titulo}</p>
+                                                        <p className={`text-lg font-bold ${tono}`} data-prueba={`real-${titulo}`}>{valor}</p>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                            {faltaPagar && (
+                                                <div className="mt-4 rounded-xl border border-[var(--glass-border)] p-4 space-y-3" data-prueba="falta-pagar">
+                                                    <div className="flex items-baseline justify-between gap-3">
+                                                        <h3 className="text-sm font-semibold text-[var(--color-text)]">Falta pagar este mes</h3>
+                                                        <span className="font-bold text-red-400">{money(faltaPagar.total, currentCurrency)}</span>
+                                                    </div>
+                                                    {faltaPagar.items.length === 0 ? (
+                                                        <p className="text-xs text-[var(--color-text-muted)]">No hay pagos pendientes este mes.</p>
+                                                    ) : (
+                                                        <div className="divide-y divide-[var(--glass-border)]">
+                                                            {faltaPagar.items.map((item, index) => (
+                                                                <div key={`${item.texto}-${index}`} className="py-1.5 flex items-start justify-between gap-3 text-xs">
+                                                                    <span className="min-w-0 text-[var(--color-text)]">
+                                                                        {item.texto}
+                                                                        {item.fecha && (
+                                                                            <span className={item.vencida ? 'text-red-400' : 'text-[var(--color-text-muted)]'}>
+                                                                                {` · ${item.vencida ? 'venció' : 'vence'} el ${fechaCorta(item.fecha)}`}
+                                                                            </span>
+                                                                        )}
+                                                                    </span>
+                                                                    <span className="shrink-0 text-[var(--color-text)]">{money(item.monto, currentCurrency)}</span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                    {faltaPagar.total > 0 && (() => {
+                                                        const diferencia = realData.queda - faltaPagar.total;
+                                                        if (diferencia >= 0) {
+                                                            return <p className="text-sm text-green-400">Con lo que te queda ya cubres lo que falta pagar, y te sobran {money(diferencia, currentCurrency)}.</p>;
+                                                        }
+                                                        const falta = -diferencia;
+                                                        const restantes = breakEven.daysInMonth - breakEven.elapsedDays;
+                                                        const dias = breakEven.avgDailyGross > 0 ? Math.ceil(falta / breakEven.avgDailyGross) : null;
+                                                        return (
+                                                            <p className="text-sm text-amber-400" data-prueba="falta-cubrir">
+                                                                Te faltan {money(falta, currentCurrency)} para cubrirlo.
+                                                                {dias !== null && ` A tu promedio de utilidad bruta (${money(breakEven.avgDailyGross, currentCurrency)} al día), lo cubres en ${dias} ${dias === 1 ? 'día' : 'días'} de venta; ${restantes === 1 ? 'queda 1 día' : `quedan ${restantes} días`} en el mes.`}
+                                                            </p>
+                                                        );
+                                                    })()}
+                                                    {faltaPagar.atrasadas.cantidad > 0 && (
+                                                        <p className="text-xs text-[var(--color-text-muted)]" data-prueba="atrasadas">
+                                                            Además, {faltaPagar.atrasadas.cantidad === 1 ? 'hay 1 cuenta atrasada' : `hay ${faltaPagar.atrasadas.cantidad} cuentas atrasadas`} de meses anteriores por {money(faltaPagar.atrasadas.total, currentCurrency)}, que no se suman aquí. Si ya se pagaron, regístralas con «Pagar» en Vencimientos, más abajo.
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            )}
+                                            <div className="mt-4">
+                                                <h3 className="text-sm font-semibold text-[var(--color-text)] mb-2">Días con pagos</h3>
+                                                {realData.dias.length === 0 ? (
+                                                    <p className="text-xs text-[var(--color-text-muted)]">Todavía no hay pagos registrados este mes.</p>
+                                                ) : (
+                                                    <div className="divide-y divide-[var(--glass-border)]" data-prueba="dias-con-pagos">
+                                                        {realData.dias.map((d) => (
+                                                            <div key={d.dia} className="py-2 flex flex-wrap items-start justify-between gap-x-4 gap-y-1 text-xs">
+                                                                <div className="min-w-0">
+                                                                    <span className="font-semibold text-[var(--color-text)]">Día {d.dia}</span>
+                                                                    <span className="text-[var(--color-text-muted)]">
+                                                                        {d.lista.map((p) => ` · ${p.texto} ${money(p.monto, currentCurrency)}`).join('')}
+                                                                    </span>
+                                                                </div>
+                                                                <span className={`shrink-0 font-medium ${d.queda >= 0 ? 'text-green-400' : 'text-red-400'}`}>Quedó {money(d.queda, currentCurrency)}</span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <div className="h-[320px]">
+                                            <ResponsiveContainer width="100%" height="100%">
+                                                <ComposedChart data={chartData} margin={{ top: 10, right: 20, left: 0, bottom: 0 }}>
+                                                    <CartesianGrid strokeDasharray="3 3" stroke="var(--glass-border)" />
+                                                    <XAxis dataKey="name" stroke="#888" tick={{ fill: '#888', fontSize: 11 }} />
+                                                    <YAxis stroke="#888" tick={{ fill: '#888', fontSize: 11 }} tickFormatter={compacto} width={48} />
+                                                    <Tooltip
+                                                        contentStyle={{ backgroundColor: 'rgba(0,0,0,0.9)', borderColor: 'rgba(255,255,255,0.1)', color: '#fff' }}
+                                                        formatter={(value, name) => [money(value, currentCurrency), name]}
+                                                        labelFormatter={label => `Día ${label}`}
+                                                    />
+                                                    <Legend wrapperStyle={{ fontSize: 12 }} />
+                                                    <Bar dataKey="ventas" name="Ventas del día" fill="var(--color-primary)" fillOpacity={0.35} radius={[3, 3, 0, 0]} />
+                                                    <Line type="monotone" dataKey="utilidadAcum" name="Utilidad bruta acumulada" stroke="#22d3ee" strokeWidth={3} dot={false} />
+                                                    <Line type="monotone" dataKey="fijoAcum" name="Costos fijos acumulados" stroke="#f87171" strokeWidth={2} strokeDasharray="6 4" dot={false} />
+                                                </ComposedChart>
+                                            </ResponsiveContainer>
+                                        </div>
+                                    )}
                                 </div>
                             )}
 
