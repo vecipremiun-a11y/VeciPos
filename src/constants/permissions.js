@@ -69,6 +69,17 @@ export const ALL_PERMISSIONS = [
         ]
     },
     {
+        // Traspasos de mercadería entre sucursales (migración 0047).
+        id: 'traspasos',
+        label: 'Traspasos',
+        permissions: [
+            { id: 'traspasos.view', label: 'Ver traspasos', desc: 'Historial de traspasos enviados y recibidos, con su guía' },
+            { id: 'traspasos.create', label: 'Enviar traspasos', desc: 'Armar la lista y enviarla. Descuenta el stock de esta sucursal' },
+            { id: 'traspasos.receive', label: 'Recibir traspasos', desc: 'Confirmar lo que llegó. Suma el stock y crea los productos que falten' },
+            { id: 'traspasos.cancel', label: 'Anular traspasos', desc: 'Anular uno que sigue en camino. El stock vuelve a la sucursal que lo envió' },
+        ]
+    },
+    {
         id: 'alerts',
         label: 'Alertas de Inventario',
         permissions: [

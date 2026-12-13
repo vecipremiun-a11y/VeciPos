@@ -324,6 +324,8 @@ const MainLayout = () => {
                 { icon: Clipboard, label: 'Perfil de Producto', path: '/product-profile', permission: 'product_profile.view', moduleKey: 'product_profile' },
                 { icon: ShieldCheck, label: 'Conciliación', path: '/inventory/reconciliation', permission: 'products.adjust_stock', moduleKey: 'inventory_control' },
                 { icon: ClipboardCheck, label: 'Control de Inventario', path: '/inventory/control', permission: 'inventory_control.view', moduleKey: 'inventory_control' },
+                // Traspasos entre sucursales y despachos (migración 0047).
+                { icon: ArrowLeftRight, label: 'Traspasos', path: '/inventory/traspasos', permission: 'traspasos.view', moduleKey: 'traspasos' },
                 { icon: Gift, label: 'Combos / Packs', path: '/inventory/combos', permission: 'combos.view', moduleKey: 'combos' }
             ]
         },

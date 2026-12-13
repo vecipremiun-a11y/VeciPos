@@ -29,6 +29,7 @@ import { offerActions, guardarReglasOferta } from '../_lib/offerActions.js';
 import { productionActions, guardarProduccionConAviso } from '../_lib/productionActions.js';
 import { asistenteActions } from '../_lib/asistenteDiario.js';
 import { memoriaActions } from '../_lib/asistenteMemoria.js';
+import { transferActions } from '../_lib/transferActions.js';
 
 // La revisión diaria (Fase 1) y la memoria, los recordatorios y las conversaciones (Fase 2).
 const ASISTENTE = { ...asistenteActions, ...memoriaActions };
@@ -134,6 +135,15 @@ export default async function handler(req, res) {
             const asistenteHandler = Object.hasOwn(ASISTENTE, clave) ? ASISTENTE[clave] : null;
             if (!asistenteHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
             return res.status(200).json(await asistenteHandler(turso, companyId, session, body));
+        }
+
+        // Traspasos de mercadería entre sucursales (migración 0047). 'traspaso.<clave>'.
+        // `companyId` es la sucursal activa: la que envía, o la que recibe al recibir.
+        if (typeof action === 'string' && action.startsWith('traspaso.')) {
+            const clave = action.slice('traspaso.'.length);
+            const traspasoHandler = Object.hasOwn(transferActions, clave) ? transferActions[clave] : null;
+            if (!traspasoHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
+            return res.status(200).json(await traspasoHandler(turso, companyId, session, body));
         }
 
         // 3) Despacho por acción (todas ya con companyId validado)

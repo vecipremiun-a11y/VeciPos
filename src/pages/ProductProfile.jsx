@@ -255,7 +255,11 @@ const ProductProfile = () => {
                 rows: await reportCall(activeCompanyId, 'productAdjustments', { productId, dateFrom: dateRange.from, dateTo: dateRange.to }).catch(() => [])
             };
 
-            const reasonLabels = { manual: 'Ajuste Manual', reconciliacion: 'Reconciliación', control_inventario: 'Control Inventario' };
+            const reasonLabels = {
+                manual: 'Ajuste Manual', reconciliacion: 'Reconciliación', control_inventario: 'Control Inventario',
+                // Traspasos entre sucursales (migración 0047).
+                traspaso_salida: 'Traspaso enviado', traspaso_entrada: 'Traspaso recibido', traspaso_anulado: 'Traspaso anulado',
+            };
 
             // Combine for Movements
             const allMovements = [

@@ -203,6 +203,16 @@ export const ALL_MODULES = [
         plan: 'professional',
         minLevel: 2,
     },
+    {
+        // Migración 0047. Profesional, como Multi-sucursal: sin una segunda
+        // sucursal solo sirve para despachar a un destino externo.
+        key: 'traspasos',
+        label: 'Traspasos',
+        description: 'Traspaso de mercadería entre sucursales y despacho a destinos externos, con guía.',
+        defaultEnabled: true,
+        plan: 'professional',
+        minLevel: 2,
+    },
 
     // ── Complementos del Marketplace (Apps) — gating real por hasApp ───
     // Se dejan con minLevel provisional; el gate efectivo lo aplica hasApp.

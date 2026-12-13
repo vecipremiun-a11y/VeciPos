@@ -30,6 +30,7 @@ export const DEFAULT_PERMS = {
         'reports.expiring',
         'combos.view', 'combos.create', 'combos.edit', 'combos.delete',
         'inventory_control.view', 'inventory_control.create', 'inventory_control.manage',
+        'traspasos.view', 'traspasos.create', 'traspasos.receive',
         'alerts.view', 'alerts.manage',
     ],
     'Supervisor': [
@@ -75,6 +76,7 @@ export const ALL_PERMS = [
     'personal.view', 'personal.manage', 'personal.attendance', 'personal.corrections', 'personal.shifts', 'personal.edit_past_shifts', 'personal.absences', 'personal.payroll', 'personal.vacations', 'personal.reports',
     'combos.view', 'combos.create', 'combos.edit', 'combos.delete',
     'inventory_control.view', 'inventory_control.create', 'inventory_control.manage',
+    'traspasos.view', 'traspasos.create', 'traspasos.receive', 'traspasos.cancel',
     'alerts.view', 'alerts.manage',
     'sii.view', 'sii.folios',
     'finance.view', 'finance.manage',

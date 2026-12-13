@@ -59,6 +59,7 @@ const Recetas = lazy(() => import('./pages/Recetas'));
 const PreorderHistory = lazy(() => import('./pages/PreorderHistory'));
 const InventoryReconciliation = lazy(() => import('./pages/InventoryReconciliation'));
 const InventoryControl = lazy(() => import('./pages/InventoryControl'));
+const Traspasos = lazy(() => import('./pages/Traspasos'));
 const ProductCombos = lazy(() => import('./pages/ProductCombos'));
 const LabelPrinting = lazy(() => import('./pages/LabelPrinting'));
 const Asistente = lazy(() => import('./pages/Asistente'));
@@ -431,6 +432,8 @@ function App() {
           <Route path="recetas" element={<ProtectedPage permission="recetas.view"><Recetas /></ProtectedPage>} />
           <Route path="inventory/reconciliation" element={<ProtectedPage permission="products.adjust_stock"><FeatureGatePage moduleKey="inventory_control"><InventoryReconciliation /></FeatureGatePage></ProtectedPage>} />
           <Route path="inventory/control" element={<ProtectedPage permission="inventory_control.view"><FeatureGatePage moduleKey="inventory_control"><InventoryControl /></FeatureGatePage></ProtectedPage>} />
+          {/* Traspasos entre sucursales (migración 0047). */}
+          <Route path="inventory/traspasos" element={<ProtectedPage permission="traspasos.view"><FeatureGatePage moduleKey="traspasos"><Traspasos /></FeatureGatePage></ProtectedPage>} />
           <Route path="inventory/combos" element={<ProtectedPage permission="combos.view"><FeatureGatePage moduleKey="combos"><ProductCombos /></FeatureGatePage></ProtectedPage>} />
           {/* Asistente IA (App del Marketplace). El gate visual es FeatureGatePage;
               el que cuida el gasto es la verificación server-side del endpoint.
