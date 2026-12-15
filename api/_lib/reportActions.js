@@ -9,6 +9,7 @@ import {
 import { billingSummary } from './billing.js';
 import { SIN_TILDES, filtroBusquedaProducto } from './busquedaProductos.js';
 import { leerConfigBoleta } from './companyActions.js';
+import { TOPE_PEDIDO_PROVEEDOR, TOPE_PEDIDO_BUSQUEDA } from '../../src/lib/topesPedido.js';
 
 // Reportes con lógica (fallback normalizado→JSON, Fase 5) — módulo compartido
 // Columnas de la grilla del POS. Sin la foto: llega después, aparte.
@@ -498,12 +499,23 @@ const REPORTS = {
         const f = filtroBusquedaProducto(search);
         if (f) { conds.push(`(${f.sql})`); extra.push(...f.args); }
         if (lowStock) conds.push('stock <= 5');
+        // Con un proveedor elegido van TODOS sus productos. El tope de 100 los
+        // cortaba (Kevin, 12-dic-2026: Coca Cola tiene 161 y la pantalla decía
+        // 100), y como la lista va de menos a más stock, lo que quedaba afuera
+        // era justo lo que tenía stock: de Coca Cola y de CCU no se veía ninguno.
+        // Medido contra la base: 161 y 186 filas tardan lo mismo que 100 (~140 ms,
+        // por idx_products_company_supplier_stock) y pesan 33-51 KB.
+        // Buscando sin proveedor el tope sigue en 100; la pantalla avisa «100+».
+        // Los dos topes están en src/lib/topesPedido.js.
+        // (Un COUNT(*) OVER () para dar el total exacto se probó y tardaba 7-15 s
+        // sin proveedor: obliga a leer todo el catálogo.)
+        const tope = supplierName ? TOPE_PEDIDO_PROVEEDOR : TOPE_PEDIDO_BUSQUEDA;
         return [{
             // Sin `image`: eran hasta 100 fotos base64 (~4 MB) en cada carga de la
             // pantalla de pedidos. Se marca cuáles tienen y se piden aparte.
             sql: `SELECT id, name, sku, price, cost, stock, tax_rate, unit, category, supplier, price_ranges,
                     CASE WHEN image IS NOT NULL AND image != '' THEN 1 ELSE 0 END AS has_image
-                  FROM products WHERE ${conds.join(' AND ')} ORDER BY stock ASC LIMIT 100`,
+                  FROM products WHERE ${conds.join(' AND ')} ORDER BY stock ASC LIMIT ${tope}`,
             args: (cid) => [cid, ...extra],
         }];
     },

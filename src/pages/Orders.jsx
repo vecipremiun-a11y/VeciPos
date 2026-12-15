@@ -5,6 +5,7 @@ import { cn } from '../lib/utils';
 import { formatCurrency } from '../utils/formatCurrency';
 import { dataApiCall, reportCall } from '../lib/dataApi';
 import { traerFotos } from '../lib/fotosProductos';
+import { TOPE_PEDIDO_PROVEEDOR, TOPE_PEDIDO_BUSQUEDA } from '../lib/topesPedido';
 import { toast } from '../lib/toast';
 import { esFraccionable, etiquetaUnidad, aCantidad, cantidadValida, CANTIDAD_TECLEABLE } from '../lib/unidades';
 import { resolverLinea, dosDecimales, MODO_UNIDAD, MODO_TOTAL, MODO_CANTIDAD } from '../lib/calculoPedido';
@@ -631,6 +632,10 @@ const Orders = () => {
 
     // Count totals
     const totalProducts = supplierProducts.length;
+    // La lista llegó al tope del servidor: hay más productos que los que se ven.
+    // Con proveedor no pasa en la práctica (trae todos); buscando sin proveedor
+    // llegan los primeros 100 y se muestra «100+».
+    const listaCortada = totalProducts >= (selectedSupplierId ? TOPE_PEDIDO_PROVEEDOR : TOPE_PEDIDO_BUSQUEDA);
     const totalSuppliers = suppliers.length;
     const lowStockCount = supplierProducts.filter(p => p.stock <= 5).length;
 
@@ -688,7 +693,7 @@ const Orders = () => {
                         <Box size={20} className="text-blue-400 hidden lg:block" />
                     </div>
                     <div className="leading-none lg:leading-normal">
-                        <p className="text-xl lg:text-2xl font-bold text-[var(--color-text)] leading-none lg:leading-normal">{totalProducts}</p>
+                        <p className="text-xl lg:text-2xl font-bold text-[var(--color-text)] leading-none lg:leading-normal">{totalProducts}{listaCortada ? '+' : ''}</p>
                         <p className="text-[9px] lg:text-xs text-[var(--color-text-muted)] uppercase lg:normal-case tracking-tight lg:tracking-normal leading-none">Productos</p>
                     </div>
                 </div>
@@ -755,7 +760,7 @@ const Orders = () => {
                     {/* Products List Header */}
                     <div className="p-2 lg:p-3 border-b border-[var(--glass-border)] bg-black/20 font-semibold text-[var(--color-text-muted)] text-xs lg:text-sm flex justify-between items-center">
                         <span>Productos {selectedSupplier ? `de ${selectedSupplier.name}` : ''}</span>
-                        <span className="text-[var(--color-primary)]">{supplierProducts.length} productos</span>
+                        <span className="text-[var(--color-primary)]">{totalProducts}{listaCortada ? '+' : ''} productos</span>
                     </div>
 
                     {/* Products List */}
@@ -840,6 +845,11 @@ const Orders = () => {
                                     </div>
                                 );
                             })}
+                            {listaCortada && (
+                                <p className="p-3 text-center text-xs text-[var(--color-text-muted)]">
+                                    Se muestran los primeros {supplierProducts.length}. Escribe más del nombre o elige un proveedor para ver el resto.
+                                </p>
+                            )}
                             </>
                         )}
                     </div>
