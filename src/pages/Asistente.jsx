@@ -221,6 +221,8 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
     const chatsApagados = useRef(false);        // sin la 0043: no se intenta guardar
     const [texto, setTexto] = useState('');
     const [pensando, setPensando] = useState(false);
+    // Un análisis largo que sigue en otra llamada: qué lleva revisado.
+    const [avance, setAvance] = useState('');
     const [cupo, setCupo] = useState(null);
     const [online, setOnline] = useState(hayConexion());
     const [dictando, setDictando] = useState(false);
@@ -429,51 +431,80 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
         const desde = anteriores.map(m => (m.en ? formatInCompanyTime(m.en, zona, 'yyyy-MM-dd') : hoy)).find(d => d < hoy);
         const enArmado = pedidoRef.current;
         const resumen = (p) => JSON.stringify({ tipo: p.tipo, filas: p.filas || p.campos, items: p.items }).slice(0, 2500);
-        try {
+        // Una llamada a /api/ai/consultar.
+        const llamar = async (cuerpo) => {
             const r = await fetch('/api/ai/consultar', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 credentials: 'include',
-                body: JSON.stringify({
-                    companyId: activeCompanyId,
-                    pregunta: consulta,
-                    imagen: foto?.dataUrl || null,
-                    currency: currentCurrency,
-                    ...(paraVoz ? { paraVoz: true } : {}),
-                    // Solo lo nuevo viaja en cada pregunta: el servidor lo suma a esta lista.
-                    // Desde el panel: la pantalla en que está trabajando, para preguntar por ella.
-                    ...(enPanel ? { pantalla: pantallaAbierta() } : {}),
-                    pedidoEnArmado: enArmado ? { proveedorId: enArmado.datos?.supplier_id, llega: enArmado.datos?.expected_delivery_date, items: enArmado.datos?.items } : null,
-                    // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
-                    // no perderse a mitad de un pedido. Si había una propuesta sin
-                    // confirmar, va también: "sí, pero a $1.500" se refiere a esa.
-                    historial: [
-                        ...(desde ? [{
-                            role: 'assistant',
-                            content: `[Esta conversación viene de antes: empezó el ${desde}. Lo que se dijo esos días puede estar desactualizado; si hace falta una cifra, vuelve a consultarla.]`,
-                        }] : []),
-                        ...anteriores.map(m => ({
-                            role: m.rol === 'user' ? 'user' : 'assistant',
-                            content: m.texto,
-                        })),
-                        ...(propuestaVista ? [{
-                            role: 'assistant',
-                            content: propuestaVista.tipo === 'crear_pedido'
-                                ? `[Pedido en armado en la pantalla, SIN crear. Para sumar o cambiar productos llama a crearPedido con lista "agregar" o "corregir" y solo lo nuevo. ${resumen(propuestaVista)}]`
-                                : `[Propuesta en pantalla, SIN confirmar. La persona no la confirmó: si pide un cambio, prepárala de nuevo. ${resumen(propuestaVista)}]`,
-                        }] : []),
-                        ...(enArmado && enArmado !== propuestaVista ? [{
-                            role: 'assistant',
-                            content: `[Además hay un pedido en armado, sin crear. Para sumarle algo llama a crearPedido con lista "agregar". ${resumen(enArmado)}]`,
-                        }] : []),
-                    ],
-                }),
+                body: JSON.stringify(cuerpo),
             });
-            const data = await r.json();
+            // Si la función se cae o pasa el límite de tiempo, Vercel contesta con su
+            // página de error, que no es JSON. Antes eso se mostraba tal cual:
+            // «Unexpected token 'A', "An error o"... is not valid JSON» (13-dic-2026).
+            const texto = await r.text();
+            try { return JSON.parse(texto); } catch { /* no es JSON: ver abajo */ }
+            const porTiempo = r.status === 504 || /TIMEOUT/i.test(texto);
+            return {
+                success: false,
+                error: porTiempo
+                    ? 'La consulta tardó demasiado y se cortó. Pídemela de nuevo.'
+                    : 'VECI no pudo responder esta vez. Intenta de nuevo en un momento.',
+            };
+        };
+        try {
+            let data = await llamar({
+                companyId: activeCompanyId,
+                pregunta: consulta,
+                imagen: foto?.dataUrl || null,
+                currency: currentCurrency,
+                ...(paraVoz ? { paraVoz: true } : {}),
+                // Solo lo nuevo viaja en cada pregunta: el servidor lo suma a esta lista.
+                // Desde el panel: la pantalla en que está trabajando, para preguntar por ella.
+                ...(enPanel ? { pantalla: pantallaAbierta() } : {}),
+                pedidoEnArmado: enArmado ? { proveedorId: enArmado.datos?.supplier_id, llega: enArmado.datos?.expected_delivery_date, items: enArmado.datos?.items } : null,
+                // Lo que se viene hablando, para repreguntar ("¿y ayer?") y para
+                // no perderse a mitad de un pedido. Si había una propuesta sin
+                // confirmar, va también: "sí, pero a $1.500" se refiere a esa.
+                historial: [
+                    ...(desde ? [{
+                        role: 'assistant',
+                        content: `[Esta conversación viene de antes: empezó el ${desde}. Lo que se dijo esos días puede estar desactualizado; si hace falta una cifra, vuelve a consultarla.]`,
+                    }] : []),
+                    ...anteriores.map(m => ({
+                        role: m.rol === 'user' ? 'user' : 'assistant',
+                        content: m.texto,
+                    })),
+                    ...(propuestaVista ? [{
+                        role: 'assistant',
+                        content: propuestaVista.tipo === 'crear_pedido'
+                            ? `[Pedido en armado en la pantalla, SIN crear. Para sumar o cambiar productos llama a crearPedido con lista "agregar" o "corregir" y solo lo nuevo. ${resumen(propuestaVista)}]`
+                            : `[Propuesta en pantalla, SIN confirmar. La persona no la confirmó: si pide un cambio, prepárala de nuevo. ${resumen(propuestaVista)}]`,
+                    }] : []),
+                    ...(enArmado && enArmado !== propuestaVista ? [{
+                        role: 'assistant',
+                        content: `[Además hay un pedido en armado, sin crear. Para sumarle algo llama a crearPedido con lista "agregar". ${resumen(enArmado)}]`,
+                    }] : []),
+                ],
+            });
+            // Un análisis largo no se corta (Kevin, 13-dic-2026: «que termine de
+            // analizar bien y me lo dé completo»): mientras el servidor diga que
+            // sigue, se le vuelve a llamar con lo que lleva. Cada llamada cabe en el
+            // límite de Vercel; el servidor pone el tope (unos 7 minutos).
+            for (let vez = 0; data?.success && data.sigue && vez < 12; vez++) {
+                if (data.cupo) setCupo(data.cupo);
+                setAvance(data.avance || 'Sigo analizando…');
+                data = await llamar({ companyId: activeCompanyId, sigue: data.sigue });
+            }
+            if (data?.success && data.sigue) {
+                data = { success: false, error: 'El análisis se alargó demasiado. Pídemelo de nuevo, o por partes.' };
+            }
             if (data?.cupo) setCupo(data.cupo);
-            return data || { success: false, error: 'No pude responder esa consulta.' };
+            return data;
         } catch (e) {
             return { success: false, error: 'No se pudo conectar: ' + e.message };
+        } finally {
+            setAvance('');
         }
     };
 
@@ -1042,8 +1073,8 @@ const Asistente = ({ enPanel = false, hablarAlAbrir = false, llamadaInicial = nu
                 {pensando && !voz && (
                     <div className="flex justify-start">
                         <div className="flex items-center gap-2 bg-[var(--glass-bg)] border border-[var(--glass-border)] rounded-xl px-3.5 py-2.5 text-sm text-[var(--color-text-muted)]">
-                            <Loader2 size={14} className="animate-spin" />
-                            Revisando tus datos…
+                            <Loader2 size={14} className="animate-spin shrink-0" />
+                            {avance || 'Revisando tus datos…'}
                         </div>
                     </div>
                 )}

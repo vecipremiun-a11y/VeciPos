@@ -13,6 +13,8 @@
 // tope corto, que es lo que conviene.
 
 import { createClient } from '@libsql/client';
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import OpenAI from 'openai';
 import { getSession, isCompanyMember } from '../_lib/guard.js';
 import { reportRun } from '../_lib/reportActions.js';
@@ -31,9 +33,64 @@ import { datosDeEmpresa, revisarNegocio } from '../_lib/asistenteDiario.js';
 import { MEMORIA, leerNotas, misRecordatorios } from '../_lib/asistenteMemoria.js';
 
 const MODELO = 'gpt-5.6-luna';
-const MAX_VUELTAS = 8;   // techo de idas y vueltas; sin esto un modelo confundido gira sin fin
+// Techo de idas y vueltas; sin esto un modelo confundido gira sin fin. Era 8: un
+// análisis serio (13-dic-2026) usa 5 o 6, y con seguir en otra llamada ya no lo
+// limita el reloj, así que se le da holgura.
+const MAX_VUELTAS = 16;
 const MAX_HISTORIAL = 16;   // mensajes anteriores que ve: con 6 se perdía a mitad de un pedido
 const MAX_LARGO_MENSAJE = 3000;
+
+// Vercel corta la función a los 60 s (vercel.json) y devuelve una página de error
+// que no es JSON: en pantalla salía «Unexpected token 'A', "An error o"... is not
+// valid JSON». Kevin, 13-dic-2026, pidiendo un pedido a Coca Cola según venta,
+// stock y rotación: medido en local, entre 41 y 56 s según la vuelta, con lecturas
+// de 8 a 21 s (ver resolverProveedores en asistenteConsultas.js) y vueltas del
+// modelo de hasta 12 s.
+//
+// Y Kevin no quiere respuestas cortadas por el reloj: «que termine de analizar bien
+// y me lo dé completo; muchas preguntas son temas muy serios». Entonces el análisis
+// no se corta: cuando a esta llamada ya no le alcanza para otra vuelta con calma,
+// devuelve `sigue` —lo hecho hasta ahí, firmado— y la pantalla vuelve a llamar al
+// tiro para seguir desde donde quedó. Cada llamada queda bajo los 60 s; el análisis
+// entero puede durar varios minutos.
+const PLAZO_SEGUIR_MS = 25_000;         // después de esto no empieza otra vuelta: sigue en otra llamada
+const PLAZO_HERRAMIENTAS_MS = 40_000;   // una vuelta con herramientas termina antes de esto (después corren ellas)
+const PLAZO_TOTAL_MS = 52_000;          // ninguna llamada al modelo termina después de esto
+const MAX_SEGUIR = 8;                   // veces que se puede seguir: unos 7 minutos de análisis
+const SEGUIR_VIGENCIA_MS = 10 * 60_000;
+const MAX_LARGO_SEGUIR = 4_000_000;     // Vercel acepta hasta 4,5 MB por pedido y respuesta
+const SIN_TIEMPO = (propuesta) => (propuesta
+    ? 'Dejé la propuesta abajo. Revisa bien los datos antes de confirmar: si algo no es lo que pediste, dime qué cambiar.'
+    : 'No alcancé a terminar este análisis. Pídemelo de nuevo, o por partes: por ejemplo, un proveedor o una categoría a la vez.');
+
+// El estado para seguir viaja por el navegador: va comprimido y firmado con el mismo
+// secreto de la sesión, para que nadie le meta datos inventados al modelo, y amarrado
+// al usuario y a un plazo.
+const secretoSeguir = () => process.env.JWT_SECRET || process.env.SESSION_SECRET || '';
+export function firmarSeguir(datos) {
+    const secreto = secretoSeguir();
+    if (!secreto) return null;
+    const cuerpo = gzipSync(Buffer.from(JSON.stringify(datos))).toString('base64url');
+    const firma = createHmac('sha256', secreto).update(cuerpo).digest('base64url');
+    const token = `${cuerpo}.${firma}`;
+    return token.length <= MAX_LARGO_SEGUIR ? token : null;
+}
+export function abrirSeguir(token, uid) {
+    const secreto = secretoSeguir();
+    if (!secreto || typeof token !== 'string' || token.length > MAX_LARGO_SEGUIR) return null;
+    const [cuerpo, firma] = token.split('.');
+    if (!cuerpo || !firma) return null;
+    const esperada = createHmac('sha256', secreto).update(cuerpo).digest();
+    const dada = Buffer.from(firma, 'base64url');
+    if (dada.length !== esperada.length || !timingSafeEqual(dada, esperada)) return null;
+    try {
+        const d = JSON.parse(gunzipSync(Buffer.from(cuerpo, 'base64url')).toString('utf8'));
+        if (d?.uid !== uid || !(Date.now() < d.vence) || !Array.isArray(d.input)) return null;
+        return d;
+    } catch {
+        return null;
+    }
+}
 
 // ── La pantalla que la persona tiene abierta ─────────────────────────────
 // Kevin (4-dic-2026): «que VECI reconozca la pantalla en que estoy trabajando, para que me
@@ -407,6 +464,8 @@ export function instrucciones(ctx, conImagen = false, { paraVoz = false } = {}) 
 }
 
 export default async function handler(req, res) {
+    // El reloj de Vercel corre desde que entra el pedido (ver PLAZO_TOTAL_MS).
+    const inicio = Date.now();
     if (req.method !== 'POST') {
         return res.status(405).json({ success: false, error: 'Method not allowed' });
     }
@@ -416,10 +475,21 @@ export default async function handler(req, res) {
 
     try {
         const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
-        const { companyId, pregunta, historial = [], imagen = null, paraVoz = false, pedidoEnArmado = null, pantalla = null } = body;
+        const { pregunta, historial = [], imagen = null, paraVoz = false, pedidoEnArmado = null, pantalla = null } = body;
+        let { companyId } = body;
+
+        // Seguir un análisis que no cupo en una llamada (ver PLAZO_SEGUIR_MS).
+        let estado = null;
+        if (body.sigue) {
+            estado = abrirSeguir(body.sigue, session.uid);
+            if (!estado) {
+                return res.status(200).json({ success: false, error: 'SIGUE', message: 'No pude retomar ese análisis. Hazme la pregunta de nuevo.' });
+            }
+            companyId = estado.companyId;
+        }
 
         if (!companyId) return res.status(400).json({ success: false, error: 'Falta companyId' });
-        if (!pregunta || typeof pregunta !== 'string' || !pregunta.trim()) {
+        if (!estado && (!pregunta || typeof pregunta !== 'string' || !pregunta.trim())) {
             return res.status(400).json({ success: false, error: 'Falta la pregunta' });
         }
 
@@ -444,7 +514,9 @@ export default async function handler(req, res) {
 
         // ── Candado 1: ritmo. Primero porque es el más barato y es el que corta
         // un bucle descontrolado sin cargar la base justo cuando está bajo golpes.
-        if (await ritmoExcedido(turso, companyId)) {
+        // Seguir un análisis no es una pregunta nueva: el ritmo y el cupo ya se
+        // revisaron cuando se hizo.
+        if (!estado && await ritmoExcedido(turso, companyId)) {
             return res.status(429).json({
                 success: false, error: 'RITMO',
                 message: `Demasiadas consultas seguidas. Espera un momento (máximo ${TOPE_POR_MIN} por minuto).`,
@@ -463,7 +535,7 @@ export default async function handler(req, res) {
 
         // ── Candado 3: cupo del mes. Tope duro en el número que se vendió.
         const cupo = await estadoCupo(turso, companyId);
-        if (cupo.agotado) {
+        if (cupo.agotado && !estado) {
             return res.status(200).json({
                 success: false, error: 'CUPO',
                 message: `Llegaste a las ${CUPO_MENSUAL.toLocaleString('es-CL')} consultas de este mes. El cupo se renueva el 1º. Si necesitas más, escríbenos.`,
@@ -473,9 +545,12 @@ export default async function handler(req, res) {
 
         // ── El ciclo con el modelo ───────────────────────────────────────
         // El pedido que se viene armando (ver crearPedido en asistenteAcciones.js).
-        const ctx = { turso, companyId, session, pedidoEnArmado: leerPedidoEnArmado(pedidoEnArmado), ...(await contexto(turso, companyId, session)) };
-        const guia = instrucciones(ctx, Boolean(imagen), { paraVoz: paraVoz === true && !imagen });
-        const pantallaAbierta = leerPantalla(pantalla);
+        const conImagen = estado ? Boolean(estado.conImagen) : Boolean(imagen);
+        const voz = estado ? Boolean(estado.paraVoz) : paraVoz === true && !imagen;
+        const enArmadoAlEmpezar = estado ? estado.pedidoEnArmado : pedidoEnArmado;
+        const ctx = { turso, companyId, session, pedidoEnArmado: leerPedidoEnArmado(enArmadoAlEmpezar), ...(await contexto(turso, companyId, session)) };
+        const guia = instrucciones(ctx, conImagen, { paraVoz: voz });
+        const pantallaAbierta = estado ? null : leerPantalla(pantalla);
 
         const openai = getOpenAI();
         const tools = definirHerramientas();
@@ -485,7 +560,7 @@ export default async function handler(req, res) {
         // una lista de bloques. La imagen viaja como data URL; el navegador ya la
         // achicó antes de mandarla, porque una foto de teléfono sin reducir son
         // varios MB y el costo en tokens crece con el tamaño.
-        const turnoUsuario = imagen
+        const turnoUsuario = estado ? null : imagen
             ? {
                 role: 'user',
                 content: [
@@ -495,7 +570,7 @@ export default async function handler(req, res) {
             }
             : { role: 'user', content: pregunta.trim() };
 
-        let input = [
+        const input = estado ? estado.input : [
             ...(Array.isArray(historial) ? historial : [])
                 .filter((m) => ['user', 'assistant'].includes(m?.role) && typeof m.content === 'string' && m.content.trim())
                 .slice(-MAX_HISTORIAL)
@@ -506,19 +581,69 @@ export default async function handler(req, res) {
         ];
 
         let respuesta = null;
-        const consultados = [];
-        let propuesta = null;
-        let descartada = null;   // la que no calzaba con lo que decía el mensaje
+        const consultados = estado ? estado.consultados : [];
+        let propuesta = estado ? estado.propuesta : null;
+        let descartada = estado ? estado.descartada : null;   // la que no calzaba con lo que decía el mensaje
         // Lo que devolvieron las lecturas (y lo que se ve en la pantalla): cifras que el mensaje puede citar.
-        let leido = pantallaAbierta?.texto || '';
-
-        for (let vuelta = 0; vuelta < MAX_VUELTAS; vuelta++) {
-            const r = await openai.responses.create({
-                model: MODELO,
-                instructions: guia,
-                tools,
-                input,
+        let leido = estado ? estado.leido : (pantallaAbierta?.texto || '');
+        const seguidas = estado ? estado.seguidas : 0;   // cuántas veces ya se siguió
+        let puedeSeguir = seguidas < MAX_SEGUIR && Boolean(secretoSeguir());
+        let avisado = estado ? Boolean(estado.avisado) : false;   // ya se le dijo que conteste
+        let sigue = null;   // lo hecho hasta acá, firmado, si esta llamada no termina
+        // Lo hecho hasta acá, para seguir desde `vuelta` (que se repite entera). Si no
+        // cabe, null: entonces se contesta en esta misma llamada.
+        const pausar = (vuelta) => {
+            sigue = firmarSeguir({
+                uid: session.uid, companyId, vence: Date.now() + SEGUIR_VIGENCIA_MS,
+                input, propuesta, descartada, leido, consultados, avisado,
+                vuelta, seguidas: seguidas + 1,
+                conImagen, paraVoz: voz, pedidoEnArmado: enArmadoAlEmpezar,
             });
+            if (!sigue) puedeSeguir = false;
+            return Boolean(sigue);
+        };
+
+        for (let vuelta = estado ? estado.vuelta : 0; vuelta < MAX_VUELTAS; vuelta++) {
+            const transcurrido = Date.now() - inicio;
+            // Ya no alcanza para otra vuelta con calma: se sigue en otra llamada.
+            if (transcurrido >= PLAZO_SEGUIR_MS && puedeSeguir && pausar(vuelta)) break;
+            // La última vuelta posible contesta sin herramientas, con todo lo que leyó.
+            const ultima = vuelta === MAX_VUELTAS - 1 || transcurrido >= PLAZO_SEGUIR_MS;
+            // Una vuelta con herramientas deja tiempo para correrlas.
+            const restante = (ultima ? PLAZO_TOTAL_MS : PLAZO_HERRAMIENTAS_MS) - transcurrido;
+            if (restante < 3_000) {
+                respuesta = SIN_TIEMPO(propuesta);
+                break;
+            }
+            if (ultima && !avisado) {
+                avisado = true;
+                input.push({
+                    role: 'developer',
+                    content: 'Ya no puedes consultar ni preparar nada más: responde ahora, completo, con todo lo que leíste. Si algo quedó sin revisar, dilo en una frase.',
+                });
+            }
+            let r;
+            try {
+                r = await openai.responses.create({
+                    model: MODELO,
+                    instructions: guia,
+                    tools,
+                    input,
+                    ...(ultima ? { tool_choice: 'none' } : {}),
+                }, {
+                    timeout: restante,
+                    // Reintentar después de un corte por tiempo pasaría el límite de Vercel.
+                    maxRetries: restante > 25_000 ? 1 : 0,
+                });
+            } catch (e) {
+                const porTiempo = e?.name === 'APIConnectionTimeoutError' || /timed? ?out/i.test(e?.message || '');
+                if (!porTiempo) throw e;
+                console.warn('[ai/consultar] se acabó el plazo en la vuelta', vuelta + 1, ultima ? '(final)' : '');
+                // Esta vuelta se repite entera en la próxima llamada, con su plazo completo.
+                if (puedeSeguir && pausar(vuelta)) break;
+                respuesta = SIN_TIEMPO(propuesta);
+                break;
+            }
 
             uso.input  += r.usage?.input_tokens || 0;
             uso.output += r.usage?.output_tokens || 0;
@@ -571,6 +696,26 @@ export default async function handler(req, res) {
             }
         }
 
+        // Un pedido de foto o de pregunta descuenta del cupo una sola vez: lo que
+        // sigue en otras llamadas se anota (para el costo real) sin créditos.
+        const tipoConsumo = estado ? 'sigue' : (conImagen ? 'foto' : 'consulta');
+
+        // No terminó: lo hecho hasta acá viaja firmado y la pantalla vuelve a llamar.
+        if (sigue) {
+            const { creditos } = await registrarConsumo(turso, { companyId, userId: session.uid, kind: tipoConsumo, uso });
+            return res.status(200).json({
+                success: true,
+                sigue,
+                avance: consultados.length ? `Sigo analizando… ya revisé ${consultados.slice(-4).join(', ')}.` : 'Sigo analizando…',
+                reportes: consultados,
+                cupo: {
+                    ...cupo,
+                    usados: cupo.usados + creditos,
+                    restantes: Math.max(0, cupo.restantes - creditos),
+                    avisar: (cupo.usados + creditos) >= CUPO_MENSUAL * 0.8,
+                },
+            });
+        }
         // Se corrigió el mensaje pero no se volvió a preparar: queda la que había.
         if (descartada && !propuesta) {
             propuesta = descartada;
@@ -587,7 +732,7 @@ export default async function handler(req, res) {
             // Una foto consume bastante más que una pregunta de texto, así que
             // descuenta 3 créditos del cupo en vez de 1: el tope tiene que medir
             // gasto, no cantidad de clics.
-            companyId, userId: session.uid, kind: imagen ? 'foto' : 'consulta', uso,
+            companyId, userId: session.uid, kind: tipoConsumo, uso,
         });
 
         return res.status(200).json({

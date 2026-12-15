@@ -24,7 +24,10 @@ export const TOPE_POR_MIN = 10;     // nadie escribe 10 preguntas en un minuto
 //
 // La voz de VECI (Realtime) todavía no descuenta: Kevin decide cómo cobrarla con lo
 // que se mida (3-dic-2026). Mientras tanto la frena VOZ_MINUTOS_MES.
-export const CREDITOS = { consulta: 1, foto: 3, resumen: 0, voz: 0, veci_abrir: 0 };
+//
+// `sigue`: un análisis largo que siguió en otra llamada (api/ai/consultar.js). La
+// pregunta ya descontó al hacerse; lo que sigue se anota solo para ver el costo real.
+export const CREDITOS = { consulta: 1, foto: 3, resumen: 0, voz: 0, veci_abrir: 0, sigue: 0 };
 
 // Tope de voz por sucursal y mes mientras se mide. Provisorio: lo fija Kevin
 // cuando decida el cobro.
