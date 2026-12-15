@@ -198,6 +198,22 @@ try {
     r = await c('utilidad', { desde: '2026-12-01', hasta: '2026-12-31', agrupar: ['producto'] });
     check('utilidad por producto', r.filas[0].producto === 'Yogur' && r.filas[0].utilidad === 981 && r.filas[0].unidades === 10, JSON.stringify(r.filas));
 
+    // Filtro por proveedor resuelto en el índice (13-dic-2026: leía el catálogo
+    // entero con sus fotos y una pregunta de VECI pasaba los 60 s de Vercel).
+    // Tiene que seguir sin importar mayúsculas ni tildes, y sin mezclar empresas.
+    await q("INSERT INTO products (id,name,price,stock,category,sku,cost,tax_rate,unit,supplier,company_id) VALUES (4,'Fanta',900,3,'Bebidas','444',600,19,'Und','Coca Cola','acme'), (5,'Sprite',900,0,'Bebidas','555',600,19,'Und','Coca Cola','acme'), (6,'Coca de otra',1,9,'x','666',1,19,'Und','Coca Cola','otra')");
+    r = await c('productos', { filtros: [{ campo: 'proveedor', operador: 'igual', valor: 'COCA cóla' }] });
+    check('proveedor igual: sin mayúsculas ni tildes, solo esta empresa', r.totales.productos === 2 && r.filas.map((x) => x.producto).sort().join() === 'Fanta,Sprite' && r.totales.unidades === 3, JSON.stringify(r.totales));
+    r = await c('productos', { filtros: [{ campo: 'proveedor', operador: 'contiene', valor: 'cola' }, { campo: 'stock', operador: 'mayor', valor: 0 }] });
+    check('proveedor contiene + stock: solo Fanta', r.filas.length === 1 && r.filas[0].producto === 'Fanta', JSON.stringify(r.filas));
+    r = await c('productos', { filtros: [{ campo: 'proveedor', operador: 'distinto', valor: 'Coca Cola' }] });
+    check('proveedor distinto: Yogur y Pan (el sin proveedor cuenta)', r.totales.productos === 2, JSON.stringify(r.totales));
+    await q("INSERT INTO product_daily_profit (company_id,product_id,day,total_quantity,total_revenue,total_cost,total_profit) VALUES ('acme',4,'2026-12-02',7,6300,4200,1094), ('otra',6,'2026-12-02',50,50,50,0)");
+    r = await c('utilidad', { desde: '2026-12-01', hasta: '2026-12-31', agrupar: ['producto'], filtros: [{ campo: 'proveedor', operador: 'igual', valor: 'Coca Cola' }] });
+    check('utilidad por producto de un proveedor: solo Fanta, 7 unidades', r.filas.length === 1 && r.filas[0].producto === 'Fanta' && r.filas[0].unidades === 7, JSON.stringify(r.filas));
+    await q('DELETE FROM product_daily_profit WHERE product_id IN (4, 6)');
+    await q('DELETE FROM products WHERE id IN (4, 5, 6)');
+
     // Qué productos cuadraron en un control (Kevin, 11-dic-2026: VECI veía la
     // cabecera «30 contados» y lo leía como 30 cuadrados). Renglones del Reporte
     // real: Coca Cola 591 14→13, Benedictino 11→21, Coca Cola 1Lt 255→33, más uno

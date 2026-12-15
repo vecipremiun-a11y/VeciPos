@@ -43,6 +43,55 @@ const t = (sql) => ({ sql, tipo: 't' });
 const h = (sql) => ({ sql, tipo: 't', simple: true });
 const n = (sql) => ({ sql, tipo: 'n' });
 
+// El proveedor está guardado DESPUÉS de la foto en `products` (columna 10; la foto,
+// en base64, es la 6): leerlo fila por fila arrastra la foto de cada producto.
+// Filtrar por proveedor leía el catálogo entero —7,5 s los totales de «productos» y
+// 8,5 s la «utilidad» por producto de Coca Cola, medido el 13-dic-2026 contra la
+// base— y una pregunta de VECI con dos de esas pasaba el límite de 60 s de Vercel.
+// Ahora los filtros `igual` y `contiene` por proveedor se resuelven antes, en el
+// índice (company_id, supplier, stock) de la migración 0016, que no tiene la foto
+// (resolverProveedores), y la consulta lee solo esos productos. Se hace en una
+// consulta aparte y no como subconsulta con SIN_TILDES adentro: 24 REPLACE dentro
+// de un IN (SELECT …) dentro del COUNT de los grupos reventaba el parser de SQLite
+// («parser stack overflow»). `distinto` no pasa por acá: con LEFT JOIN, un producto
+// borrado (p nulo) dejaría de contar.
+const claveFiltro = (f) => `${f?.campo}\u0000${f?.operador}\u0000${String(f?.valor ?? '')}`;
+function proveedorEnIndice(x, c) {
+    if (c?.sql !== 'p.supplier') return false;
+    // Solo donde `p` es la tabla products (en todos los temas de hoy lo es).
+    return x.desde === 'products p' || /\bJOIN products p ON\b/.test(x.joins?.p || '');
+}
+
+/** Los proveedores, tal como están guardados, que calzan con cada filtro `igual` o `contiene`. */
+async function resolverProveedores(turso, companyId, params) {
+    const mapa = new Map();
+    const x = Object.hasOwn(TEMAS, params?.tema) ? TEMAS[params.tema] : null;
+    if (!x || !Array.isArray(params?.filtros)) return mapa;
+    for (const f of params.filtros.slice(0, 6)) {
+        const c = f && Object.hasOwn(x.campos, f.campo) ? x.campos[f.campo] : null;
+        if (!proveedorEnIndice(x, c) || !['igual', 'contiene'].includes(f.operador)) continue;
+        if (f.valor == null || String(f.valor).trim() === '') continue;   // el error lo da armar()
+        const conds = [];
+        const args = [companyId];
+        if (f.operador === 'contiene') {
+            for (const palabra of sinTildes(f.valor).split(/\s+/).filter(Boolean).slice(0, 5)) {
+                conds.push(`${SIN_TILDES('supplier')} LIKE ?`);
+                args.push(`%${palabra}%`);
+            }
+        } else {
+            conds.push(`${SIN_TILDES("COALESCE(supplier, '')")} = ?`);
+            args.push(sinTildes(f.valor).trim());
+        }
+        if (!conds.length) continue;
+        const r = await turso.execute({
+            sql: `SELECT DISTINCT supplier FROM products WHERE company_id = ? AND supplier IS NOT NULL AND ${conds.join(' AND ')} LIMIT 500`,
+            args,
+        });
+        mapa.set(claveFiltro(f), r.rows.map((row) => row.supplier));
+    }
+    return mapa;
+}
+
 const siNo = (cond) => `CASE WHEN ${cond} THEN 'Sí' ELSE 'No' END`;
 const suma = (col) => `ROUND(COALESCE(SUM(${col}), 0), 2)`;
 
@@ -630,7 +679,7 @@ function normalizar(params, x) {
     return p;
 }
 
-function armar(params, companyId, tz) {
+function armar(params, companyId, tz, proveedores = new Map()) {
     const x = Object.hasOwn(TEMAS, params?.tema) ? TEMAS[params.tema] : null;
     exigir(x, `No existe el tema "${params?.tema}". Los temas son: ${Object.keys(TEMAS).join(', ')}.`);
     const p = normalizar(params, x);
@@ -680,6 +729,16 @@ function armar(params, companyId, tz) {
             exigir(op, `Para ${f.campo} (número) usa: igual, distinto, mayor, menor, mayor_igual, menor_igual, vacio.`);
             donde.push(`${c.sql} ${op} ?`);
             args.push(num);
+        } else if (proveedores.has(claveFiltro(f))) {
+            // Ya resuelto en el índice (ver resolverProveedores): los nombres tal como
+            // están guardados. Sin ninguno que calce, no hay filas.
+            const nombres = proveedores.get(claveFiltro(f));
+            if (nombres.length) {
+                donde.push(`p.id IN (SELECT ps.id FROM products ps WHERE ps.company_id = ? AND ps.supplier IN (${nombres.map(() => '?').join(', ')}))`);
+                args.push(companyId, ...nombres);
+            } else {
+                donde.push('0');
+            }
         } else if (f.operador === 'contiene') {
             const col = c.simple ? c.sql : SIN_TILDES(c.sql);
             for (const palabra of sinTildes(valor).split(/\s+/).filter(Boolean).slice(0, 5)) {
@@ -806,8 +865,13 @@ function recortar(filas, tope = MAX_CARACTERES) {
 
 export async function consultar(turso, companyId, params, { tz = TZ_DEFECTO, moneda = 'CLP' } = {}) {
     let plan;
+    // Si esto falla, se filtra por proveedor como antes (más lento, mismo resultado).
+    const proveedores = await resolverProveedores(turso, companyId, params).catch((e) => {
+        console.warn('[asistenteConsultas] proveedores por índice:', e?.message);
+        return new Map();
+    });
     try {
-        plan = armar(params, companyId, tz);
+        plan = armar(params, companyId, tz, proveedores);
     } catch (e) {
         if (e instanceof Pedido) return { error: e.message };
         throw e;
