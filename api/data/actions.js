@@ -255,6 +255,7 @@ export default async function handler(req, res) {
             case 'supplierCreate':
             case 'supplierUpdate':
             case 'supplierDelete':
+            case 'supplierRutAgregar':
             case 'supplierOrdersFetch':
             case 'supplierOrderCreate':
             case 'supplierOrderSetStatus':

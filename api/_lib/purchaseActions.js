@@ -7,6 +7,8 @@ import { presentationActions } from './presentationActions.js';
 import { guardarReglasOferta, estabaEnOferta } from './offerActions.js';
 import { syncPresentationsToStoreSinEsperar } from '../integration/client.js';
 import { prepararSalida, revisarSaldo, consultasDeSalida, borrarSalidasLigadas, nuevoGrupoSalida } from './saleDeFondos.js';
+import { identificarProveedor, recordarAlias, rutsDe, proveedoresConRut, revisarRutsProveedor } from './proveedorFactura.js';
+import { tienePermiso } from './aiGuards.js';
 
 const nowIso = () => new Date().toISOString();
 const textoFactura = (numero, proveedor, que = 'Pago factura') => `${que} #${String(numero || '').trim() || 'S/N'}${proveedor ? ` · ${proveedor}` : ''}`;
@@ -20,14 +22,20 @@ async function auditLog(turso, companyId, session, action, entity, details) {
 
 // ── Proveedores ──────────────────────────────────────────────────
 
+// El RUT (migración 0049) es lo que permite saber de quién es una factura. Se
+// guarda solo si vino en el pedido y la base ya tiene la columna; si no, el
+// proveedor se guarda igual que antes.
 async function supplierCreate(turso, companyId, session, { supplier }) {
     if (!supplier?.name) return { success: false, error: 'Falta el nombre del proveedor' };
+    const rut = await revisarRutsProveedor(turso, companyId, supplier.rut);
+    if (rut.error) return { success: false, error: rut.error };
+    const conRut = !rut.omitir;
     const result = await turso.execute({
-        sql: `INSERT INTO suppliers (name, phone, email, seller_name, order_days, delivery_days, status, company_id, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        sql: `INSERT INTO suppliers (name, phone, email, seller_name, order_days, delivery_days, status, company_id, created_at${conRut ? ', rut' : ''})
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?${conRut ? ', ?' : ''}) RETURNING *`,
         args: [supplier.name, supplier.phone || '', supplier.email || '', supplier.seller_name || '',
             supplier.order_days || '', supplier.delivery_days || '', supplier.status || 'active',
-            companyId, nowIso()],
+            companyId, nowIso(), ...(conRut ? [rut.valor] : [])],
     });
     await auditLog(turso, companyId, session, 'CREATE', 'SUPPLIER', { name: supplier.name });
     return { success: true, supplier: result.rows[0] };
@@ -44,10 +52,15 @@ async function supplierUpdate(turso, companyId, session, { id, supplier }) {
     const oldName = prev.rows[0].name;
     const nameChanged = oldName !== supplier.name;
 
+    const rut = await revisarRutsProveedor(turso, companyId, supplier.rut, id);
+    if (rut.error) return { success: false, error: rut.error };
+    const conRut = !rut.omitir;
+
     const queries = [{
-        sql: 'UPDATE suppliers SET name = ?, phone = ?, email = ?, seller_name = ?, order_days = ?, delivery_days = ?, status = ? WHERE id = ? AND company_id = ?',
+        sql: `UPDATE suppliers SET name = ?, phone = ?, email = ?, seller_name = ?, order_days = ?, delivery_days = ?, status = ?${conRut ? ', rut = ?' : ''} WHERE id = ? AND company_id = ?`,
         args: [supplier.name, supplier.phone || '', supplier.email || '', supplier.seller_name || '',
-            supplier.order_days || '', supplier.delivery_days || '', supplier.status || 'active', id, companyId],
+            supplier.order_days || '', supplier.delivery_days || '', supplier.status || 'active',
+            ...(conRut ? [rut.valor] : []), id, companyId],
     }];
     if (nameChanged) {
         queries.push({
@@ -71,6 +84,55 @@ async function supplierDelete(turso, companyId, session, { id }) {
     });
     await auditLog(turso, companyId, session, 'DELETE', 'SUPPLIER', { id });
     return { success: true };
+}
+
+/**
+ * «Esta factura es de Coca Cola»: guarda el RUT leído en el proveedor y, si se
+ * manda el pedido recién creado desde la foto, lo vincula a él.
+ *
+ * El RUT se SUMA a los que ya tenga: un proveedor puede facturar con dos razones
+ * sociales, y la segunda aparece justo así, en una factura que no se reconoció.
+ * Desde ahí, las facturas con ese RUT se reconocen solas.
+ */
+async function supplierRutAgregar(turso, companyId, session, { supplierId, rut, pedidoId = null }) {
+    if (!(await tienePermiso(turso, session?.uid, companyId, 'suppliers.edit'))) {
+        return { success: false, error: 'Tu usuario no puede editar proveedores. Pídeselo al dueño.' };
+    }
+    const { validos } = rutsDe(rut);
+    if (validos.length !== 1) return { success: false, error: 'El RUT no es válido' };
+    const nuevo = validos[0];
+
+    const { conRut, proveedores } = await proveedoresConRut(turso, companyId);
+    if (!conRut) return { success: false, error: 'Falta actualizar la base para guardar el RUT del proveedor (migración 0049).' };
+    const prov = proveedores.find((p) => p.id === Number(supplierId));
+    if (!prov) return { success: false, error: 'Ese proveedor no es de esta empresa' };
+
+    const revision = await revisarRutsProveedor(turso, companyId, [...prov.ruts, nuevo].join(','), prov.id);
+    if (revision.error) return { success: false, error: revision.error };
+
+    const queries = [{
+        sql: 'UPDATE suppliers SET rut = ? WHERE id = ? AND company_id = ?',
+        args: [revision.valor, prov.id, companyId],
+    }];
+    // Solo un pedido que sigue pendiente: uno ya recibido es historia.
+    if (pedidoId) {
+        queries.push({
+            sql: `UPDATE supplier_orders SET supplier_id = ?, supplier_name = ?
+                  WHERE id = ? AND company_id = ? AND status = 'pending'`,
+            args: [prov.id, prov.name, pedidoId, companyId],
+        });
+    }
+    queries.push({
+        sql: 'INSERT INTO audit_logs (company_id, user_id, action, entity, details, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        args: [companyId, session?.uid ?? null, 'UPDATE', 'SUPPLIER',
+            JSON.stringify({ id: prov.id, rutAgregado: nuevo, pedidoId: pedidoId || null }), nowIso()],
+    });
+    const r = await turso.batch(queries, 'write');
+    return {
+        success: true,
+        supplier: { id: prov.id, name: prov.name, rut: revision.valor },
+        pedidoVinculado: pedidoId ? Number(r[1]?.rowsAffected || 0) > 0 : false,
+    };
 }
 
 // ── Órdenes a proveedor ──────────────────────────────────────────
@@ -520,31 +582,24 @@ async function purchaseCreate(turso, companyId, session, { purchase }) {
     // emparejados de una foto y ninguno con su código guardado.
     //
     // Solo se agregan códigos NUEVOS. Si ese código ya apunta a OTRO producto
-    // no se pisa: puede ser un error de tipeo, y moverlo en silencio rompería
-    // la próxima factura. Para corregirlo está la ficha del producto.
+    // del mismo proveedor no se pisa: puede ser un error de tipeo, y moverlo en
+    // silencio rompería la próxima factura. Para corregirlo está la ficha del
+    // producto. Van al grupo del proveedor de la compra (migración 0049).
     // Best-effort: la compra ya quedó guardada pase lo que pase acá.
     const codigosAprendidos = [];
     const codigosEnConflicto = [];
+    let provCompra = null;
+    try { provCompra = await proveedorDeLaEmpresa(turso, companyId, purchase.supplierId); } catch { /* sin proveedor */ }
     for (const item of seAplican) {
         const codigo = item?.codigoProveedor ? String(item.codigoProveedor).trim().slice(0, 64) : '';
         if (!codigo) continue;
         try {
-            const previo = await turso.execute({
-                sql: `SELECT a.product_id, p.name FROM product_supplier_aliases a
-                      LEFT JOIN products p ON p.id = a.product_id AND p.company_id = a.company_id
-                      WHERE a.company_id = ? AND a.alias_code = ? LIMIT 1`,
-                args: [companyId, codigo],
+            const r = await recordarAlias(turso, companyId, session, {
+                productId: item.id, supplierId: provCompra, campo: 'alias_code', valor: codigo,
+                source: 'aprendido', siChoca: 'respetar',
             });
-            const ya = previo.rows[0];
-            if (ya && String(ya.product_id) === String(item.id)) continue;
-            if (ya) { codigosEnConflicto.push({ codigo, producto: item.name, yaEsDe: ya.name }); continue; }
-            await turso.execute({
-                sql: `INSERT INTO product_supplier_aliases
-                        (company_id, product_id, supplier_id, alias_code, source, created_at, created_by)
-                      VALUES (?, ?, ?, ?, 'aprendido', ?, ?)`,
-                args: [companyId, item.id, purchase.supplierId || null, codigo, nowIso(), session?.uid ?? null],
-            });
-            codigosAprendidos.push({ codigo, producto: item.name });
+            if (r.conflicto) codigosEnConflicto.push({ codigo, producto: item.name, yaEsDe: r.yaEsDe });
+            else if (r.nuevo) codigosAprendidos.push({ codigo, producto: item.name });
         } catch (err) {
             console.warn('[compra] no se pudo aprender el código', codigo, err?.message);
         }
@@ -889,25 +944,55 @@ const quitarTildes = (s) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g,
 //      que ninguna comparación podría adivinar ("DINAMITA FH 100").
 //   3. El nombre igual, ignorando mayúsculas, tildes y espacios.
 //   4. Puntaje por palabras (lo de siempre).
-async function buscarProducto(turso, companyId, descripcion, codigo = null) {
+//
+// Lo aprendido es POR PROVEEDOR (migración 0049). Con el proveedor de la factura
+// sabido se mira lo suyo y lo viejo sin proveedor, nunca lo de otro: así un
+// código de Coca Cola no puede caer en un producto de CCU. Sin proveedor se mira
+// todo, pero si el mismo código apunta a productos distintos según quién lo
+// enseñó, no se elige: se pregunta.
+async function buscarProducto(turso, companyId, descripcion, codigo = null, supplierId = null) {
     // ── 1 y 2: lo aprendido ──────────────────────────────────────────────
     const codigoLimpio = codigo ? String(codigo).trim() : null;
     const textoCompacto = compacto(descripcion);
+    const prov = Number(supplierId) || null;
     if (codigoLimpio || textoCompacto) {
         const a = await turso.execute({
             sql: `SELECT p.id, p.name, p.sku, p.cost, p.tax_rate, p.units_per_box,
+                         a.id AS alias_id, a.supplier_id AS alias_proveedor,
                          a.alias_code IS NOT NULL AND a.alias_code = ? AS por_codigo
                   FROM product_supplier_aliases a
                   JOIN products p ON p.id = a.product_id AND p.company_id = a.company_id
                   WHERE a.company_id = ?
                     AND ((? IS NOT NULL AND a.alias_code = ?) OR (? <> '' AND a.alias_text = ?))
-                  ORDER BY por_codigo DESC LIMIT 1`,
-            args: [codigoLimpio, companyId, codigoLimpio, codigoLimpio, textoCompacto, textoCompacto],
+                    AND (? IS NULL OR a.supplier_id IS NULL OR a.supplier_id = ?)
+                  ORDER BY ${prov ? '(a.supplier_id IS NOT NULL) DESC, ' : ''}por_codigo DESC
+                  LIMIT 10`,
+            args: [codigoLimpio, companyId, codigoLimpio, codigoLimpio, textoCompacto, textoCompacto, prov, prov],
         });
-        if (a.rows[0]) {
+        let filas = a.rows;
+        if (filas.length && !prov) {
+            const porCodigo = filas.filter((f) => Number(f.por_codigo) === 1);
+            const fuertes = porCodigo.length ? porCodigo : filas;
+            const distintos = [...new Map(fuertes.map((f) => [String(f.id), f])).values()];
+            if (distintos.length > 1) {
+                return {
+                    ambiguo: true,
+                    motivo: 'ese código lo usan dos proveedores para productos distintos; elige cuál es',
+                    candidatos: distintos.slice(0, 6).map((x) => ({
+                        id: Number(x.id), name: x.name, sku: x.sku || '', taxRate: Number(x.tax_rate) || 0,
+                    })),
+                };
+            }
+            filas = distintos;
+        }
+        const f = filas[0];
+        if (f) {
             return {
-                ...a.rows[0],
-                aprendido: Number(a.rows[0].por_codigo) === 1 ? 'código' : 'nombre',
+                ...f,
+                aprendido: Number(f.por_codigo) === 1 ? 'código' : 'nombre',
+                // Una equivalencia vieja, sin proveedor, que sirvió para una
+                // factura de proveedor sabido: quien llama puede pasarla a él.
+                aliasSinProveedor: prov && f.alias_proveedor == null ? Number(f.alias_id) : null,
                 alternativas: [],
             };
         }
@@ -1066,21 +1151,21 @@ function detectarBulto({ costoLinea, costoCatalogo, unitsPerBox, empaque }) {
     return null;
 }
 
-async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, lineas = [], numeroFactura = null }) {
+async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, rut = null, lineas = [], numeroFactura = null }) {
     if (!Array.isArray(lineas) || lineas.length === 0) {
         return { success: false, error: 'La factura no trae renglones' };
     }
 
-    // Proveedor: se busca por nombre; si no está, el pedido se crea igual sin
-    // vincularlo, porque perder la factura entera por eso sería peor.
-    let supplierId = null, supplierName = proveedor || 'Sin proveedor';
-    if (proveedor) {
-        const s = await turso.execute({
-            sql: 'SELECT id, name FROM suppliers WHERE company_id = ? AND LOWER(name) LIKE ? LIMIT 1',
-            args: [companyId, `%${String(proveedor).toLowerCase().split(/\s+/)[0]}%`],
-        });
-        if (s.rows[0]) { supplierId = s.rows[0].id; supplierName = s.rows[0].name; }
-    }
+    // Proveedor: por el RUT impreso, y si no, por el nombre (ver
+    // identificarProveedor). Si no se sabe, el pedido se crea igual sin
+    // vincularlo, porque perder la factura entera por eso sería peor; la
+    // pantalla pregunta de quién es y lo vincula después.
+    const quien = await identificarProveedor(turso, companyId, { rut, nombre: proveedor });
+    const supplierId = quien.id || null;
+    const supplierName = quien.name || proveedor || 'Sin proveedor';
+    // Lo viejo sin proveedor se pasa a este solo cuando el RUT lo confirma: un
+    // nombre parecido no alcanza para mudar la memoria de lugar.
+    const adoptar = new Set();
 
     const items = [];
     const sinEmparejar = [];
@@ -1125,7 +1210,8 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
             sinEmparejar.push({ renglon, descripcion: l.descripcion, motivo: 'sin cantidad o sin costo' });
             continue;
         }
-        const p = await buscarProducto(turso, companyId, l.descripcion, l.codigo);
+        const p = await buscarProducto(turso, companyId, l.descripcion, l.codigo, supplierId);
+        if (p?.aliasSinProveedor && quien.por === 'rut') adoptar.add(p.aliasSinProveedor);
         if (!p) {
             sinEmparejar.push({
                 renglon, descripcion: l.descripcion, cantidad, costo,
@@ -1143,7 +1229,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
                 // desde la pantalla, el costo con impuesto tiene que salir del
                 // que traía la factura, no del que el producto tenga en su ficha.
                 iva: l.iva != null ? Number(l.iva) : null,
-                motivo: 'hay varios productos que le calzan igual; elegí vos cuál',
+                motivo: p.motivo || 'hay varios productos que le calzan igual; elegí vos cuál',
                 candidatos: p.candidatos,
             });
             continue;
@@ -1217,8 +1303,28 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
         });
     }
 
+    // Lo que la pantalla necesita para decir de quién es la factura y, si hace
+    // falta, preguntarlo una vez y guardar el RUT.
+    const proveedorFactura = {
+        por: quien.por,
+        rut: quien.rut,
+        // El RUT se ofrece para guardar cuando se leyó y todavía no es de nadie.
+        preguntar: Boolean(quien.rut) && quien.por !== 'rut' && quien.conRut,
+        sugerido: quien.sugerido || (quien.id ? { id: quien.id, name: quien.name } : null),
+        impreso: proveedor || null,
+    };
+
     if (items.length === 0) {
-        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar };
+        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura };
+    }
+
+    for (const aliasId of adoptar) {
+        try {
+            await turso.execute({
+                sql: 'UPDATE product_supplier_aliases SET supplier_id = ? WHERE id = ? AND company_id = ? AND supplier_id IS NULL',
+                args: [supplierId, aliasId, companyId],
+            });
+        } catch { /* que no se caiga la carga de la factura por esto */ }
     }
 
     const total = items.reduce((s, i) => s + i.total, 0);
@@ -1245,6 +1351,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
         // Se devuelve para poder anotar de qué proveedor viene cada equivalencia
         // que la persona corrija en la pantalla.
         supplierId: supplierId || null,
+        proveedorFactura,
         numeroFactura: folio,
         emparejados: items.length,
         total,
@@ -1271,9 +1378,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
 // todos los meses y que la próxima factura entre sola.
 //
 // Se guardan las dos llaves cuando están: el código del proveedor (la fuerte,
-// no cambia aunque cambien el nombre) y el texto compactado. Si la equivalencia
-// ya existía apuntando a otro producto, se pisa — corregir de nuevo tiene que
-// poder arreglar una corrección equivocada.
+// no cambia aunque cambien el nombre) y el texto compactado. Van al grupo de
+// ese proveedor (migración 0049). Si la equivalencia ya existía apuntando a
+// otro producto, se pisa — corregir de nuevo tiene que poder arreglar una
+// corrección equivocada.
 async function productAliasLearn(turso, companyId, session, { productId, codigo, texto, supplierId }) {
     if (!productId) return { success: false, error: 'Falta el producto' };
 
@@ -1289,29 +1397,23 @@ async function productAliasLearn(turso, companyId, session, { productId, codigo,
     });
     if (!p.rows[0]) return { success: false, error: 'Ese producto no es de esta empresa' };
 
-    const ahora = nowIso();
-    const guardar = async (campo, valor) => {
-        if (!valor) return;
-        await turso.execute({
-            sql: `INSERT INTO product_supplier_aliases
-                    (company_id, product_id, supplier_id, ${campo}, source, created_at, created_by)
-                  VALUES (?, ?, ?, ?, 'aprendido', ?, ?)
-                  -- El índice es parcial, así que el ON CONFLICT tiene que
-                  -- repetir su condición: sin el WHERE, SQLite no lo reconoce
-                  -- como el índice en conflicto y tira error.
-                  ON CONFLICT(company_id, ${campo}) WHERE ${campo} IS NOT NULL DO UPDATE SET
-                    product_id = excluded.product_id,
-                    supplier_id = excluded.supplier_id,
-                    created_at = excluded.created_at,
-                    created_by = excluded.created_by`,
-            args: [companyId, productId, supplierId || null, valor, ahora, session?.uid ?? null],
-        });
-    };
-
-    await guardar('alias_code', codigoLimpio);
-    await guardar('alias_text', textoCompacto);
+    const prov = await proveedorDeLaEmpresa(turso, companyId, supplierId);
+    const datos = { productId, supplierId: prov, source: 'aprendido', siChoca: 'mover' };
+    if (codigoLimpio) await recordarAlias(turso, companyId, session, { ...datos, campo: 'alias_code', valor: codigoLimpio });
+    if (textoCompacto) await recordarAlias(turso, companyId, session, { ...datos, campo: 'alias_text', valor: textoCompacto });
 
     return { success: true, recordado: { codigo: codigoLimpio, texto: textoCompacto } };
+}
+
+// El proveedor que manda la pantalla, solo si es de esta empresa.
+async function proveedorDeLaEmpresa(turso, companyId, supplierId) {
+    const id = Number(supplierId) || null;
+    if (!id) return null;
+    const r = await turso.execute({
+        sql: 'SELECT id FROM suppliers WHERE id = ? AND company_id = ?',
+        args: [id, companyId],
+    });
+    return r.rows[0] ? id : null;
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -1342,11 +1444,12 @@ async function productAliasesList(turso, companyId, session, { productId }) {
 /**
  * Agrega un código a mano.
  *
- * Un mismo código no puede apuntar a dos productos: el índice de la tabla lo
- * impide, y tiene sentido —si la factura dice 390065281, es UN producto—. Si el
- * código ya estaba en otro, se MUEVE (igual que cuando alguien corrige dos veces
- * un renglón mal emparejado) pero se avisa de dónde vino, para que nadie se
- * entere por casualidad de que se lo sacó a otro producto.
+ * Dentro de un proveedor, un código es UN producto —si la factura de Carozzi
+ * dice 390065281, es uno solo—. Si ese código de ese proveedor ya estaba en
+ * otro producto, se MUEVE (igual que cuando alguien corrige dos veces un renglón
+ * mal emparejado) pero se avisa de dónde vino, para que nadie se entere por
+ * casualidad de que se lo sacó a otro producto. El mismo número en OTRO
+ * proveedor es otra cosa y no se toca (migración 0049).
  */
 async function productAliasAdd(turso, companyId, session, { productId, codigo, supplierId }) {
     if (!productId) return { success: false, error: 'Falta el producto' };
@@ -1360,35 +1463,13 @@ async function productAliasAdd(turso, companyId, session, { productId, codigo, s
     });
     if (!p.rows[0]) return { success: false, error: 'Ese producto no es de esta empresa' };
 
-    // ¿A quién apuntaba antes?
-    const previo = await turso.execute({
-        sql: `SELECT a.product_id, p.name
-              FROM product_supplier_aliases a
-              JOIN products p ON p.id = a.product_id AND p.company_id = a.company_id
-              WHERE a.company_id = ? AND a.alias_code = ?`,
-        args: [companyId, limpio],
+    const prov = await proveedorDeLaEmpresa(turso, companyId, supplierId);
+    const r = await recordarAlias(turso, companyId, session, {
+        productId, supplierId: prov, campo: 'alias_code', valor: limpio, source: 'manual', siChoca: 'mover',
     });
-    const anterior = previo.rows[0];
-    if (anterior && Number(anterior.product_id) === Number(productId)) {
-        return { success: false, error: 'Ese producto ya tiene ese código' };
-    }
+    if (r.mismo) return { success: false, error: 'Ese producto ya tiene ese código' };
 
-    await turso.execute({
-        sql: `INSERT INTO product_supplier_aliases
-                (company_id, product_id, supplier_id, alias_code, source, created_at, created_by)
-              VALUES (?, ?, ?, ?, 'manual', ?, ?)
-              -- El índice es parcial: el ON CONFLICT tiene que repetir su WHERE
-              -- o SQLite no lo reconoce como el índice en conflicto.
-              ON CONFLICT(company_id, alias_code) WHERE alias_code IS NOT NULL DO UPDATE SET
-                product_id = excluded.product_id,
-                supplier_id = excluded.supplier_id,
-                source = 'manual',
-                created_at = excluded.created_at,
-                created_by = excluded.created_by`,
-        args: [companyId, productId, supplierId || null, limpio, nowIso(), session?.uid ?? null],
-    });
-
-    return { success: true, codigo: limpio, movidoDe: anterior ? anterior.name : null };
+    return { success: true, codigo: limpio, movidoDe: r.movidoDe || null };
 }
 
 /** Saca un código (o un texto aprendido) de un producto. */
@@ -1412,6 +1493,7 @@ export const purchaseActions = {
     supplierCreate,
     supplierUpdate,
     supplierDelete,
+    supplierRutAgregar,
     supplierOrdersFetch,
     supplierOrderCreate,
     supplierOrderSetStatus,

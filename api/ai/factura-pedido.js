@@ -45,6 +45,9 @@ const ESQUEMA = {
     type: 'object',
     properties: {
         proveedor: { type: 'string', description: 'Nombre del proveedor que emite la factura' },
+        // El RUT es lo que dice con certeza de quién es la factura: el nombre
+        // impreso rara vez calza con el que tiene guardado el proveedor.
+        rutEmisor: { type: 'string', description: 'RUT del proveedor que EMITE la factura, tal cual está impreso. "" si no se lee' },
         numeroFactura: { type: 'string', description: 'Número o folio del documento' },
         fecha: { type: 'string', description: 'Fecha de emisión en AAAA-MM-DD, o "" si no se lee' },
         totalNeto: { type: 'number', description: 'Total neto impreso, 0 si no aparece' },
@@ -76,7 +79,7 @@ const ESQUEMA = {
             },
         },
     },
-    required: ['proveedor', 'numeroFactura', 'fecha', 'totalNeto', 'lineas'],
+    required: ['proveedor', 'rutEmisor', 'numeroFactura', 'fecha', 'totalNeto', 'lineas'],
     additionalProperties: false,
 };
 
@@ -84,6 +87,7 @@ const INSTRUCCIONES = [
     'Leé esta factura de compra de un comercio chileno y devolvé sus datos.',
     '',
     'Transcribí lo que ves, sin corregir ni completar. Si un dato está borroso, dejalo vacío en vez de suponerlo.',
+    'RUT: en `rutEmisor` va el RUT de QUIEN EMITE la factura, el proveedor. Está arriba, en el recuadro de "FACTURA ELECTRÓNICA N°" o junto a su razón social. NO es el RUT del cliente (Señor(es), Cliente, Receptor): ese es el de este comercio. Copialo con su dígito verificador; si no se lee entero, dejalo vacío.',
     'Si la factura trae una columna de código de producto, copiala EXACTA en `codigo`. Es lo que después permite reconocer el producto sin depender del nombre.',
     'La descripción va tal cual está impresa, con sus abreviaturas: no la expandas ni la corrijas. "DINAMITA FH 100" se transcribe así, no como "Doritos Dinamita Flamin Hot".',
     'Devolvé los renglones en el MISMO orden en que están impresos, de arriba hacia abajo, sin agruparlos ni ordenarlos: quien revisa el pedido lo va siguiendo con la factura en la mano.',
@@ -202,6 +206,7 @@ export default async function handler(req, res) {
         // ── Emparejar y crear ────────────────────────────────────────────
         const resultado = await supplierOrderFromInvoice(turso, companyId, session, {
             proveedor: leido.proveedor,
+            rut: leido.rutEmisor || null,
             lineas: leido.lineas,
             numeroFactura: leido.numeroFactura,
         });

@@ -2,6 +2,12 @@ import React, { useState } from 'react';
 import { Plus, Edit, Trash2, X, Phone, Mail, Search } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { usePermissions } from '../hooks/usePermissions';
+import { validateRut, formatRut } from '../utils/rutValidation';
+
+// El RUT del proveedor puede ser más de uno (dos razones sociales): se guardan
+// separados por coma. Acá se muestran con puntos y se revisa cada uno.
+const partesRut = (texto) => String(texto || '').split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
+const mostrarRuts = (texto) => partesRut(texto).map((p) => (validateRut(p) ? formatRut(p) : p)).join(', ');
 
 // Sin tildes y en minúsculas: escribir "munoz" tiene que encontrar "Muñoz".
 const normalizar = (txt) => String(txt ?? '')
@@ -249,22 +255,25 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
 
     React.useEffect(() => {
         if (supplierToEdit) {
-            setFormData(supplierToEdit);
+            setFormData({ ...supplierToEdit, rut: mostrarRuts(supplierToEdit.rut) });
         } else {
-            setFormData({ name: '', phone: '', email: '', status: 'active' });
+            setFormData({ name: '', phone: '', email: '', status: 'active', rut: '' });
         }
     }, [supplierToEdit, isOpen]);
 
     if (!isOpen) return null;
 
+    const rutMalo = partesRut(formData.rut).find((p) => !validateRut(p));
+
     const handleSubmit = (e) => {
         e.preventDefault();
+        if (rutMalo) return;
         onSave(formData);
     };
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--glass-bg)] backdrop-blur-sm p-4">
-            <div className="glass-card modal-solido w-full max-w-md relative animate-[float_0.3s_ease-out]">
+            <div className="glass-card modal-solido w-full max-w-md max-h-[90vh] overflow-y-auto relative animate-[float_0.3s_ease-out]">
                 <button
                     onClick={onClose}
                     className="absolute top-4 right-4 text-[var(--color-text-muted)] hover:text-[var(--color-text)] transition-colors"
@@ -287,6 +296,25 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
                             required
                             placeholder="Ej. Distribuidora Central"
                         />
+                    </div>
+
+                    {/* Con el RUT, el lector de facturas sabe de quién es cada
+                        factura sin depender del nombre impreso. */}
+                    <div>
+                        <label className="block text-sm text-[var(--color-text-muted)] mb-1">RUT</label>
+                        <input
+                            type="text"
+                            inputMode="text"
+                            autoCapitalize="characters"
+                            value={formData.rut || ''}
+                            onChange={(e) => setFormData({ ...formData, rut: e.target.value })}
+                            onBlur={() => setFormData((f) => ({ ...f, rut: mostrarRuts(f.rut) }))}
+                            className={`glass-input w-full ${rutMalo ? '!border-red-500/60' : ''}`}
+                            placeholder="Ej: 76.123.456-0"
+                        />
+                        {rutMalo && (
+                            <p className="text-xs text-red-400 mt-1">{rutMalo} no es un RUT válido</p>
+                        )}
                     </div>
 
                     <div>
@@ -373,7 +401,8 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
                         </button>
                         <button
                             type="submit"
-                            className="btn-primary py-2 px-6"
+                            disabled={Boolean(rutMalo)}
+                            className="btn-primary py-2 px-6 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                             Guardar
                         </button>

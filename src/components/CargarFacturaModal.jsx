@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Camera, AlertTriangle, CheckCircle2, Loader2, FileWarning } from 'lucide-react';
+import { X, Camera, AlertTriangle, CheckCircle2, Loader2, FileWarning, BadgeCheck } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { achicarImagen } from '../lib/dictado';
 import { fetchConLimite } from '../lib/conectividad';
 import { formatCurrency } from '../utils/formatCurrency';
 import { toast } from '../lib/toast';
 import { dataApiCall } from '../lib/dataApi';
+import { formatRut } from '../utils/rutValidation';
 
 // Foto de factura → pedido creado, sin conversación de por medio.
 //
@@ -136,6 +137,21 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                 ? { ...i, cantidad: sugerencia.cantidadPropuesta, costo: sugerencia.costoPropuesto }
                 : i),
         }));
+    };
+
+    // «Esta factura es de…»: el RUT quedó guardado en el proveedor y el pedido
+    // vinculado a él. Lo que se corrija desde acá se aprende para ese proveedor.
+    const proveedorGuardado = (supplier) => {
+        useStore.setState((st) => ({
+            suppliers: (st.suppliers || []).map((x) => (Number(x.id) === Number(supplier.id) ? { ...x, rut: supplier.rut } : x)),
+        }));
+        setResultado((prev) => prev && ({
+            ...prev,
+            proveedor: supplier.name,
+            supplierId: supplier.id,
+            proveedorFactura: { ...prev.proveedorFactura, por: 'rut', preguntar: false },
+        }));
+        avisar.current?.({ pedidoId: resultado?.pedidoId });
     };
 
     const enlazar = async (posicion, candidato) => {
@@ -276,6 +292,12 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                     </p>
                                 </div>
                             </div>
+
+                            <ProveedorDeLaFactura
+                                info={resultado.proveedorFactura}
+                                pedidoId={resultado.pedidoId}
+                                onGuardado={proveedorGuardado}
+                            />
 
                             {resultado.yaCargada && (
                                 <div className="flex gap-3 p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30">
@@ -447,6 +469,85 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
             </div>
         </div>,
         document.body
+    );
+};
+
+// De quién es la factura.
+//
+// Con el RUT ya guardado en el proveedor, una línea que lo confirma. Si el RUT
+// se leyó pero no es de ningún proveedor, se pregunta UNA vez: se elige el
+// proveedor, el RUT queda guardado en él y desde ahí sus facturas se reconocen
+// solas, sin depender del nombre impreso.
+const ProveedorDeLaFactura = ({ info, pedidoId, onGuardado }) => {
+    const { suppliers, activeCompanyId } = useStore();
+    const [elegido, setElegido] = useState(info?.sugerido?.id ? String(info.sugerido.id) : '');
+    const [guardando, setGuardando] = useState(false);
+    if (!info?.rut) return null;
+    const rut = formatRut(info.rut);
+
+    if (info.por === 'rut') {
+        return (
+            <p className="flex items-center gap-1.5 text-xs text-green-400">
+                <BadgeCheck size={14} className="shrink-0" />
+                Proveedor reconocido por su RUT {rut}
+            </p>
+        );
+    }
+    if (!info.preguntar) return null;
+
+    const lista = [...(suppliers || [])]
+        .filter((s) => s.status !== 'inactive' || String(s.id) === elegido)
+        .sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
+
+    const guardar = async () => {
+        if (!elegido || guardando) return;
+        setGuardando(true);
+        const r = await dataApiCall('supplierRutAgregar', {
+            companyId: activeCompanyId, supplierId: Number(elegido), rut: info.rut, pedidoId,
+        });
+        setGuardando(false);
+        if (!r?.success) { toast(r?.error || 'No se pudo guardar el RUT', 'error'); return; }
+        toast(`RUT guardado en ${r.supplier.name}. Sus próximas facturas se reconocen solas.`, 'success');
+        onGuardado?.(r.supplier);
+    };
+
+    return (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-3">
+            <div className="text-sm">
+                <p className="font-bold text-amber-400">
+                    {info.por === 'nombre' && info.sugerido
+                        ? `¿Esta factura es de ${info.sugerido.name}?`
+                        : '¿De qué proveedor es esta factura?'}
+                </p>
+                <p className="text-[var(--color-text)] break-words">
+                    RUT {rut}{info.impreso ? ` · ${info.impreso}` : ''}
+                </p>
+                <p className="text-xs text-[var(--color-text-muted)] mt-1">
+                    Al guardarlo, las próximas facturas con este RUT se reconocen solas.
+                </p>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+                <select
+                    value={elegido}
+                    onChange={(e) => setElegido(e.target.value)}
+                    className="glass-input flex-1 min-h-11 text-sm"
+                    aria-label="Proveedor de la factura"
+                >
+                    <option value="">Elige el proveedor…</option>
+                    {lista.map((s) => (
+                        <option key={s.id} value={String(s.id)}>{s.name}</option>
+                    ))}
+                </select>
+                <button
+                    onClick={guardar}
+                    disabled={!elegido || guardando}
+                    className="min-h-11 px-4 rounded-lg bg-[var(--color-primary)] text-black font-bold text-sm disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                    {guardando && <Loader2 size={14} className="animate-spin" />}
+                    Guardar RUT
+                </button>
+            </div>
+        </div>
     );
 };
 
