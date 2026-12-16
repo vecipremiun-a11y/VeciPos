@@ -14,6 +14,8 @@ import { compressImage, validateImage } from '../lib/imageCompression';
 import { formatCurrency } from '../utils/formatCurrency';
 import { desdeSiguiente, puedeAgregarTramo, encadenarHasta, erroresEscala, primerErrorEscala } from '../utils/escalaTramos';
 import { aInputLocal, deInputLocal, finDelDia, resumenOferta } from '../lib/ofertas';
+import { EMPAQUES } from '../lib/cajasCompra';
+import { dataApiCall } from '../lib/dataApi';
 
 const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false }) => {
     const { categories, suppliers, currentCurrency, taxRates, fetchAlertSettings, hasModule, fetchProductAliases, presentacionesDe, deletePresentation, productPresentations, reglasOferta, activeCompanyId } = useStore();
@@ -39,6 +41,12 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
     const [codigos, setCodigos] = useState([]);
     const [codigosBorrados, setCodigosBorrados] = useState([]);
     const [nuevoCodigo, setNuevoCodigo] = useState('');
+
+    // Compra al proveedor (migración 0048): empaque, unidades y mínimo. Se leen
+    // aparte al abrir, porque las listas de productos no los traen, junto con la
+    // caja que sugieren las compras. `disponible` es false sin la migración.
+    const [compraInfo, setCompraInfo] = useState({ disponible: true, sugerida: null });
+    const compraTocadaRef = useRef(false);
     const skuScannerRef = useRef(null);
     const skuScannerContainerId = 'sku-barcode-reader';
 
@@ -102,7 +110,9 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
         preorder_price_per_kg: '',
         preorder_gram_per_unit: '',
         preorder_use_base_price: true,
-        units_per_box: ''
+        units_per_box: '',
+        purchase_pack: '',
+        purchase_min_packs: ''
     });
     const [marginPercentage, setMarginPercentage] = useState('');
     const [alertConfig, setAlertConfig] = useState({
@@ -147,7 +157,7 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
             }
         } else {
             inicialRef.current = null;
-            setFormData({ name: '', price: '', stock: '', unit: 'Und', category: '', sku: '', image: '', cost: '', supplier: '', tax_rate: 0, extra_taxes: [], is_offer: false, offer_price: '', sale_mode: 'sale_only', allow_item_notes: false, preorder_unit: '', preorder_billing_unit: 'unit', preorder_price_per_kg: '', preorder_gram_per_unit: '', preorder_use_base_price: true, units_per_box: '' });
+            setFormData({ name: '', price: '', stock: '', unit: 'Und', category: '', sku: '', image: '', cost: '', supplier: '', tax_rate: 0, extra_taxes: [], is_offer: false, offer_price: '', sale_mode: 'sale_only', allow_item_notes: false, preorder_unit: '', preorder_billing_unit: 'unit', preorder_price_per_kg: '', preorder_gram_per_unit: '', preorder_use_base_price: true, units_per_box: '', purchase_pack: '', purchase_min_packs: '' });
             setMarginPercentage('');
             setAlertConfig({ is_active: false, min_stock: 5, critical_stock: 2, priority: 'normal', notify_system: true, notify_whatsapp: false, cooldown_hours: 6 });
         }
@@ -166,6 +176,44 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
         });
         return () => { vigente = false; };
     }, [productToEdit, isOpen, fetchProductAliases]);
+
+    // Compra al proveedor: lo guardado (las listas no traen el empaque ni el
+    // mínimo, y la caja puede haber cambiado en otra caja) y lo que dicen las
+    // compras. Se ajusta también lo "inicial": si no, Guardar lo vería como un
+    // cambio que nadie hizo.
+    useEffect(() => {
+        if (!isOpen && !isInline) return;
+        compraTocadaRef.current = false;
+        setCompraInfo({ disponible: true, sugerida: null });
+        if (!productToEdit?.id || !activeCompanyId) return;
+        let vigente = true;
+        dataApiCall('cajas.ficha', { companyId: activeCompanyId, productId: productToEdit.id }).then((r) => {
+            if (!vigente || !r?.success) return;
+            setCompraInfo({ disponible: r.disponible !== false, sugerida: r.sugerida || null });
+            if (compraTocadaRef.current) return;
+            const { unidades, empaque, minimo } = r.compra || {};
+            if (inicialRef.current) {
+                inicialRef.current = {
+                    ...inicialRef.current,
+                    units_per_box: unidades || 0,
+                    purchase_pack: empaque || null,
+                    purchase_min_packs: minimo || 0,
+                };
+            }
+            setFormData((prev) => ({
+                ...prev,
+                units_per_box: unidades || '',
+                purchase_pack: empaque || '',
+                purchase_min_packs: minimo || '',
+            }));
+        });
+        return () => { vigente = false; };
+    }, [productToEdit, isOpen, isInline, activeCompanyId]);
+
+    const cambiarCompra = (e) => {
+        compraTocadaRef.current = true;
+        handleChange(e);
+    };
 
     // Load alert settings when editing a product
     useEffect(() => {
@@ -311,6 +359,8 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
             extra_taxes: impuestosExtra(fd.extra_taxes),
             offer_price: toNum(fd.offer_price),
             units_per_box: parseInt(fd.units_per_box) || 0,
+            purchase_pack: fd.purchase_pack || null,
+            purchase_min_packs: parseInt(fd.purchase_min_packs) || 0,
             is_offer: !!fd.is_offer,
         };
         // Sin módulo Pedidos: nunca guardar productos en modo encargo
@@ -585,6 +635,84 @@ const ProductModal = ({ isOpen, onClose, onSave, productToEdit, isInline = false
                             </div>
                         )}
                     </div>
+
+                    {/* Compra al proveedor (migración 0048): en qué bulto llega.
+                        No es la venta por caja (eso son las unidades de medida):
+                        se puede comprar un display de 24 y vender packs de 6. */}
+                    {(() => {
+                        const empaque = formData.purchase_pack || 'Caja';
+                        const sug = compraInfo.sugerida;
+                        const mostrarSugerencia = sug && Number(sug.unidades) !== (parseInt(formData.units_per_box) || 0);
+                        return (
+                            <div className="rounded-xl border border-white/10 bg-white/5 p-3">
+                                <div className="flex items-center gap-2 mb-3">
+                                    <Package size={15} className="text-[var(--color-primary)]" />
+                                    <span className="text-sm font-medium text-[var(--color-text-soft)]">Compra al proveedor</span>
+                                </div>
+                                <div className={cn('grid gap-3', compraInfo.disponible ? 'grid-cols-2 sm:grid-cols-3' : 'grid-cols-1')}>
+                                    {compraInfo.disponible && (
+                                        <div>
+                                            <label className="block text-xs text-[var(--color-text-muted)] mb-1">Empaque</label>
+                                            <select
+                                                name="purchase_pack"
+                                                value={formData.purchase_pack || ''}
+                                                onChange={cambiarCompra}
+                                                className="glass-input w-full text-sm"
+                                            >
+                                                {EMPAQUES.map((e) => (
+                                                    <option key={e} value={e === 'Caja' ? '' : e} className="bg-gray-900">{e}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    )}
+                                    <div>
+                                        <label className="block text-xs text-[var(--color-text-muted)] mb-1">Unidades por {empaque.toLowerCase()}</label>
+                                        <input
+                                            type="number"
+                                            inputMode="numeric"
+                                            min="0"
+                                            step="1"
+                                            name="units_per_box"
+                                            value={formData.units_per_box || ''}
+                                            onChange={cambiarCompra}
+                                            placeholder="Ej: 10"
+                                            className="glass-input w-full text-sm"
+                                        />
+                                    </div>
+                                    {compraInfo.disponible && (
+                                        <div>
+                                            <label className="block text-xs text-[var(--color-text-muted)] mb-1">Mínimo de {empaque.toLowerCase()}s</label>
+                                            <input
+                                                type="number"
+                                                inputMode="numeric"
+                                                min="0"
+                                                step="1"
+                                                name="purchase_min_packs"
+                                                value={formData.purchase_min_packs || ''}
+                                                onChange={cambiarCompra}
+                                                placeholder="Ej: 2"
+                                                className="glass-input w-full text-sm"
+                                            />
+                                        </div>
+                                    )}
+                                </div>
+                                {mostrarSugerencia && (
+                                    <div className="mt-3 flex items-center justify-between gap-3 rounded-lg bg-amber-500/10 border border-amber-500/20 px-3 py-2">
+                                        <span className="text-xs text-[var(--color-text-soft)] leading-snug">
+                                            Tus últimas compras: {sug.ultimas.join(', ')}. Sugiere {empaque.toLowerCase()} de <b>{sug.unidades}</b>.
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => cambiarCompra({ target: { name: 'units_per_box', value: String(sug.unidades) } })}
+                                            className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 transition-colors"
+                                        >
+                                            Usar {sug.unidades}
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        );
+                    })()}
 
                     {/* Camera Scanner Modal for SKU */}
                     {showSkuScanner && (

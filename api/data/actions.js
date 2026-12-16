@@ -30,6 +30,7 @@ import { productionActions, guardarProduccionConAviso } from '../_lib/production
 import { asistenteActions } from '../_lib/asistenteDiario.js';
 import { memoriaActions } from '../_lib/asistenteMemoria.js';
 import { transferActions } from '../_lib/transferActions.js';
+import { cajasCompraActions, guardarCompraFicha } from '../_lib/cajasCompraActions.js';
 
 // La revisión diaria (Fase 1) y la memoria, los recordatorios y las conversaciones (Fase 2).
 const ASISTENTE = { ...asistenteActions, ...memoriaActions };
@@ -144,6 +145,14 @@ export default async function handler(req, res) {
             const traspasoHandler = Object.hasOwn(transferActions, clave) ? transferActions[clave] : null;
             if (!traspasoHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
             return res.status(200).json(await traspasoHandler(turso, companyId, session, body));
+        }
+
+        // Cajas de compra: en qué bulto le llega cada producto (migración 0048). 'cajas.<clave>'.
+        if (typeof action === 'string' && action.startsWith('cajas.')) {
+            const clave = action.slice('cajas.'.length);
+            const cajasHandler = Object.hasOwn(cajasCompraActions, clave) ? cajasCompraActions[clave] : null;
+            if (!cajasHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
+            return res.status(200).json(await cajasHandler(turso, companyId, session, body));
         }
 
         // 3) Despacho por acción (todas ya con companyId validado)
@@ -815,6 +824,12 @@ async function productCreate(turso, companyId, session, product) {
     // que el alta no dependa de la migración 0033.
     if (result.rows[0]?.id) await guardarReglasOferta(turso, companyId, result.rows[0].id, product, false);
 
+    // Empaque y pedido mínimo de compra (migración 0048): aparte, para que el alta
+    // no dependa de la migración.
+    if (result.rows[0]?.id && (product.purchase_pack || Number(product.purchase_min_packs) > 0)) {
+        await guardarCompraFicha(turso, companyId, result.rows[0].id, product);
+    }
+
     // Insumo y receta (migración 0038): tabla aparte, después del alta, porque
     // necesita el id. Si falla, el producto igual queda guardado y se avisa.
     const avisoProduccion = result.rows[0]?.id && product._produccion
@@ -982,6 +997,9 @@ async function productUpdateParcial(turso, companyId, session, id, cambios) {
 
     // Reglas de la oferta: solo si se tocó la oferta (la ficha las manda entonces).
     await guardarReglasOferta(turso, companyId, id, cambios, estabaEnOferta);
+
+    // Empaque y pedido mínimo de compra (migración 0048): solo si la ficha los cambió.
+    await guardarCompraFicha(turso, companyId, id, cambios);
 
     // Insumo y receta: la ficha los manda solo si cambiaron (null = ya no tiene).
     const tocaProduccion = cambios._produccion !== undefined;

@@ -60,6 +60,7 @@ const PreorderHistory = lazy(() => import('./pages/PreorderHistory'));
 const InventoryReconciliation = lazy(() => import('./pages/InventoryReconciliation'));
 const InventoryControl = lazy(() => import('./pages/InventoryControl'));
 const Traspasos = lazy(() => import('./pages/Traspasos'));
+const CajasCompra = lazy(() => import('./pages/CajasCompra'));
 const ProductCombos = lazy(() => import('./pages/ProductCombos'));
 const LabelPrinting = lazy(() => import('./pages/LabelPrinting'));
 const Asistente = lazy(() => import('./pages/Asistente'));
@@ -423,6 +424,8 @@ function App() {
           <Route path="clients" element={<ProtectedPage permission="clients.view"><Clients /></ProtectedPage>} />
           <Route path="orders" element={<ProtectedPage permission="supplier_orders.create"><FeatureGatePage moduleKey="supplier_orders"><Orders /></FeatureGatePage></ProtectedPage>} />
           <Route path="orders/history" element={<ProtectedPage permission="supplier_orders.view"><FeatureGatePage moduleKey="supplier_orders"><SupplierOrders /></FeatureGatePage></ProtectedPage>} />
+          {/* Cajas de compra: en qué bulto llega cada producto (migración 0048). */}
+          <Route path="orders/cajas" element={<ProtectedPage permission="products.edit"><FeatureGatePage moduleKey="supplier_orders"><CajasCompra /></FeatureGatePage></ProtectedPage>} />
           <Route path="preorders" element={<ProtectedPage permission="preorders.view"><FeatureGatePage moduleKey="preorders"><Preorders /></FeatureGatePage></ProtectedPage>} />
           <Route path="preorders/history" element={<ProtectedPage permission="preorders.view"><FeatureGatePage moduleKey="preorders"><PreorderHistory /></FeatureGatePage></ProtectedPage>} />
           <Route path="store-orders" element={<ProtectedPage permission="preorders.view"><FeatureGatePage moduleKey="web"><StoreOrders /></FeatureGatePage></ProtectedPage>} />

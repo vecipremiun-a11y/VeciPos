@@ -302,6 +302,8 @@ const MainLayout = () => {
             subItems: [
                 { icon: ClipboardList, label: 'Pedido', path: '/orders', permission: 'supplier_orders.create' },
                 { icon: ClipboardList, label: 'Pedidos Realizados', path: '/orders/history', permission: 'supplier_orders.view' },
+                // En qué bulto llega cada producto (migración 0048).
+                { icon: Package, label: 'Cajas de compra', path: '/orders/cajas', permission: 'products.edit' },
                 // Movida desde Inventario: una compra es el final del circuito de
                 // una orden de compra, no un dato del catálogo.
                 { icon: ClipboardList, label: 'Compras', path: '/purchases', permission: 'purchases.view', moduleKey: 'purchases' },
