@@ -9,6 +9,7 @@ import { syncPresentationsToStoreSinEsperar } from '../integration/client.js';
 import { prepararSalida, revisarSaldo, consultasDeSalida, borrarSalidasLigadas, nuevoGrupoSalida } from './saleDeFondos.js';
 import { identificarProveedor, recordarAlias, rutsDe, proveedoresConRut, revisarRutsProveedor } from './proveedorFactura.js';
 import { tienePermiso } from './aiGuards.js';
+import { resolverModelo, bultoSegunModelo } from './modelosFactura.js';
 
 const nowIso = () => new Date().toISOString();
 const textoFactura = (numero, proveedor, que = 'Pago factura') => `${que} #${String(numero || '').trim() || 'S/N'}${proveedor ? ` · ${proveedor}` : ''}`;
@@ -1151,7 +1152,12 @@ function detectarBulto({ costoLinea, costoCatalogo, unitsPerBox, empaque }) {
     return null;
 }
 
-async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, rut = null, lineas = [], numeroFactura = null }) {
+async function supplierOrderFromInvoice(turso, companyId, session, {
+    proveedor, rut = null, lineas = [], numeroFactura = null,
+    // Facturas Fase 2 (migración 0050): los modelos que la IA tuvo a la vista y
+    // la clave del que dijo usar. Sin modelos, todo es como antes.
+    modelos = [], modeloElegido = null,
+}) {
     if (!Array.isArray(lineas) || lineas.length === 0) {
         return { success: false, error: 'La factura no trae renglones' };
     }
@@ -1163,6 +1169,13 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
     const quien = await identificarProveedor(turso, companyId, { rut, nombre: proveedor });
     const supplierId = quien.id || null;
     const supplierName = quien.name || proveedor || 'Sin proveedor';
+    // El modelo solo vale si es del proveedor que se reconoció acá: la IA no
+    // decide sola de quién es la factura (ver resolverModelo).
+    const { modelo, descartado: modeloDescartado } = resolverModelo(modelos, modeloElegido, supplierId);
+    const exenta = modelo?.taxMode === 'exenta';
+    let ivaEnCero = 0;
+    // Vinieron en cajas según el modelo, pero el producto no tiene guardado cuántas trae.
+    const cajasSinDato = [];
     // Lo viejo sin proveedor se pasa a este solo cuando el RUT lo confirma: un
     // nombre parecido no alcanza para mudar la memoria de lugar.
     const adoptar = new Set();
@@ -1216,7 +1229,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
             sinEmparejar.push({
                 renglon, descripcion: l.descripcion, cantidad, costo,
                 codigo: l.codigo || null,
-                iva: l.iva != null ? Number(l.iva) : null,
+                iva: exenta ? 0 : (l.iva != null ? Number(l.iva) : null),
                 motivo: 'no está en el catálogo',
             });
             continue;
@@ -1228,7 +1241,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
                 // El IVA del renglón viaja con él: si después se engancha a mano
                 // desde la pantalla, el costo con impuesto tiene que salir del
                 // que traía la factura, no del que el producto tenga en su ficha.
-                iva: l.iva != null ? Number(l.iva) : null,
+                iva: exenta ? 0 : (l.iva != null ? Number(l.iva) : null),
                 motivo: p.motivo || 'hay varios productos que le calzan igual; elegí vos cuál',
                 candidatos: p.candidatos,
             });
@@ -1238,21 +1251,28 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
         // La factura cuenta bultos y el local vende paquetes. Ver detectarBulto.
         let cantidadFinal = cantidad;
         let costoFinal = costo;
-        const bulto = detectarBulto({
+        // El modelo de la factura, si dice en qué viene la cantidad, es una
+        // pista más (ver bultoSegunModelo).
+        const bulto = bultoSegunModelo(detectarBulto({
             costoLinea: costo,
             costoCatalogo: p.cost,
             unitsPerBox: p.units_per_box,
             empaque: l.empaque || l.descripcion,
-        });
-        if (bulto?.seguro) {
+        }), p, costo, modelo?.quantityUnit, l.empaque);
+        if (bulto?.sinDato) {
+            cajasSinDato.push({ productId: p.id, producto: p.name, descripcion: l.descripcion });
+        } else if (bulto?.seguro) {
             cantidadFinal = Math.round(cantidad * bulto.unidades * 1000) / 1000;
             costoFinal = Math.round((costo / bulto.unidades) * 100) / 100;
             porCaja.push({
                 descripcion: l.descripcion, producto: p.name,
                 unidades: bulto.unidades, cantidad: cantidadFinal, costo: costoFinal,
+                ...(bulto.porModelo ? { porModelo: true } : {}),
             });
-            // Se guarda en la ficha para que la próxima factura entre sola.
-            if (Number(p.units_per_box) !== bulto.unidades) {
+            // Se guarda en la ficha para que la próxima factura entre sola. No
+            // cuando lo decidió el modelo: la caja guardada a mano no se pisa
+            // con una deducción.
+            if (!bulto.porModelo && Number(p.units_per_box) !== bulto.unidades) {
                 try {
                     await turso.execute({
                         sql: 'UPDATE products SET units_per_box = ? WHERE id = ? AND company_id = ?',
@@ -1272,7 +1292,9 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
 
         const cantidad2 = cantidadFinal;
         const costo2 = costoFinal;
-        const tasa = l.iva != null ? Number(l.iva) : Number(p.tax_rate) || 0;
+        // Factura exenta según su modelo: IVA 0 aunque la IA haya puesto otro.
+        if (exenta && Number(l.iva) > 0) ivaEnCero++;
+        const tasa = exenta ? 0 : (l.iva != null ? Number(l.iva) : Number(p.tax_rate) || 0);
         const costoConIva = Math.round(costo2 * (1 + tasa / 100));
         items.push({
             id: p.id,
@@ -1310,9 +1332,17 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
         rut: quien.rut,
         // El RUT se ofrece para guardar cuando se leyó y todavía no es de nadie.
         preguntar: Boolean(quien.rut) && quien.por !== 'rut' && quien.conRut,
-        sugerido: quien.sugerido || (quien.id ? { id: quien.id, name: quien.name } : null),
+        // Si no se supo de quién es pero la IA usó el modelo de un proveedor,
+        // ese queda sugerido: no se aplica, pero se pregunta con él marcado.
+        sugerido: quien.sugerido || (quien.id ? { id: quien.id, name: quien.name } : null)
+            || (modeloDescartado?.motivo === 'sin_proveedor' && modeloDescartado.proveedor
+                ? { id: modeloDescartado.proveedorId, name: modeloDescartado.proveedor } : null),
         impreso: proveedor || null,
     };
+    const modeloFactura = modelo ? {
+        id: modelo.id, nombre: modelo.name, proveedor: modelo.supplierName || supplierName,
+        cantidadEn: modelo.quantityUnit, iva: modelo.taxMode, ivaEnCero,
+    } : null;
 
     if (items.length === 0) {
         return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura };
@@ -1367,6 +1397,11 @@ async function supplierOrderFromInvoice(turso, companyId, session, { proveedor, 
         porCaja,
         sugerencias,
         sinEmparejar,
+        // Facturas Fase 2: con qué modelo se leyó, el que se descartó y lo que
+        // vino en cajas sin saber cuántas trae.
+        modeloFactura,
+        modeloDescartado,
+        cajasSinDato,
     };
 }
 

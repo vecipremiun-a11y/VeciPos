@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Camera, AlertTriangle, CheckCircle2, Loader2, FileWarning, BadgeCheck } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { X, Camera, AlertTriangle, CheckCircle2, Loader2, FileWarning, BadgeCheck, FileText } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { achicarImagen } from '../lib/dictado';
 import { fetchConLimite } from '../lib/conectividad';
@@ -299,6 +300,8 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                 onGuardado={proveedorGuardado}
                             />
 
+                            <ModeloDeLaFactura resultado={resultado} onClose={onClose} />
+
                             {resultado.yaCargada && (
                                 <div className="flex gap-3 p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30">
                                     <FileWarning size={20} className="text-yellow-400 shrink-0 mt-0.5" />
@@ -547,6 +550,62 @@ const ProveedorDeLaFactura = ({ info, pedidoId, onGuardado }) => {
                     Guardar RUT
                 </button>
             </div>
+        </div>
+    );
+};
+
+// Con qué modelo se leyó la factura (Facturas Fase 2).
+//
+// La línea verde dice que se usó el modelo del proveedor. Si la IA eligió un
+// modelo que no es del proveedor reconocido, no se aplicó y se avisa: las
+// cantidades y el IVA quedaron como se leyeron. Y los renglones que el modelo
+// dice que vienen en cajas, pero sin saber cuántas trae cada una, se listan
+// para completarlos en Cajas de compra.
+const ModeloDeLaFactura = ({ resultado, onClose }) => {
+    const m = resultado?.modeloFactura;
+    const d = resultado?.modeloDescartado;
+    const sinCaja = resultado?.cajasSinDato || [];
+    if (!m && !d && !sinCaja.length) return null;
+    return (
+        <div className="space-y-3">
+            {m && (
+                <p className="flex items-start gap-1.5 text-xs text-green-400">
+                    <FileText size={14} className="shrink-0 mt-0.5" />
+                    <span>
+                        Leída con el modelo «{m.nombre}» de {m.proveedor}
+                        {m.ivaEnCero > 0 && ` · IVA en 0 en ${m.ivaEnCero === 1 ? 'un renglón' : `${m.ivaEnCero} renglones`}: la factura es exenta`}
+                    </span>
+                </p>
+            )}
+            {d && (
+                <div className="flex gap-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-sm">
+                    <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />
+                    <p className="text-[var(--color-text)] break-words">
+                        {d.motivo === 'otro_proveedor'
+                            ? `La lectura usó el modelo «${d.nombre}» de ${d.proveedor || 'otro proveedor'}, pero esta factura es de ${resultado.proveedor}. Se cargó sin modelo: revisa las cantidades y el IVA.`
+                            : `Parece una factura de ${d.proveedor || 'un proveedor con modelo'}, pero no se pudo confirmar por el RUT. Se cargó sin modelo: revisa las cantidades y el IVA.`}
+                    </p>
+                </div>
+            )}
+            {sinCaja.length > 0 && (
+                <div className="flex gap-3 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-sm">
+                    <AlertTriangle size={18} className="text-amber-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                        <p className="font-bold text-amber-400">
+                            {sinCaja.length === 1 ? 'Un producto vino en cajas' : `${sinCaja.length} productos vinieron en cajas`} sin saber cuántas unidades trae cada una
+                        </p>
+                        <p className="text-[var(--color-text-muted)] mb-1">
+                            Entraron contando cajas. Anota cuántas unidades trae la caja y la próxima factura se reparte sola.
+                        </p>
+                        {sinCaja.map((c) => (
+                            <p key={c.productId} className="text-[var(--color-text)] break-words">· {c.producto}</p>
+                        ))}
+                        <Link to="/orders/cajas" onClick={onClose} className="inline-block mt-2 text-xs font-bold text-[var(--color-primary)] underline">
+                            Abrir Cajas de compra
+                        </Link>
+                    </div>
+                </div>
+            )}
         </div>
     );
 };

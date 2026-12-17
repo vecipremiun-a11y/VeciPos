@@ -31,6 +31,7 @@ import { asistenteActions } from '../_lib/asistenteDiario.js';
 import { memoriaActions } from '../_lib/asistenteMemoria.js';
 import { transferActions } from '../_lib/transferActions.js';
 import { cajasCompraActions, guardarCompraFicha } from '../_lib/cajasCompraActions.js';
+import { modelosFacturaActions } from '../_lib/modelosFactura.js';
 
 // La revisión diaria (Fase 1) y la memoria, los recordatorios y las conversaciones (Fase 2).
 const ASISTENTE = { ...asistenteActions, ...memoriaActions };
@@ -153,6 +154,14 @@ export default async function handler(req, res) {
             const cajasHandler = Object.hasOwn(cajasCompraActions, clave) ? cajasCompraActions[clave] : null;
             if (!cajasHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
             return res.status(200).json(await cajasHandler(turso, companyId, session, body));
+        }
+
+        // Modelos de factura por proveedor (migración 0050). 'facturaModelo.<clave>'.
+        if (typeof action === 'string' && action.startsWith('facturaModelo.')) {
+            const clave = action.slice('facturaModelo.'.length);
+            const modeloHandler = Object.hasOwn(modelosFacturaActions, clave) ? modelosFacturaActions[clave] : null;
+            if (!modeloHandler) return res.status(400).json({ success: false, error: 'Acción no válida' });
+            return res.status(200).json(await modeloHandler(turso, companyId, session, body));
         }
 
         // 3) Despacho por acción (todas ya con companyId validado)

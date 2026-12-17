@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Plus, Edit, Trash2, X, Phone, Mail, Search } from 'lucide-react';
+import { Plus, Edit, Trash2, X, Phone, Mail, Search, FileText } from 'lucide-react';
 import { useStore } from '../store/useStore';
+import ModelosFacturaModal from '../components/ModelosFacturaModal';
 import { usePermissions } from '../hooks/usePermissions';
 import { validateRut, formatRut } from '../utils/rutValidation';
 
@@ -246,6 +247,7 @@ const Suppliers = () => {
 };
 
 const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
+    const [verModelos, setVerModelos] = useState(false);
     const [formData, setFormData] = useState({
         name: '',
         phone: '',
@@ -259,6 +261,7 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
         } else {
             setFormData({ name: '', phone: '', email: '', status: 'active', rut: '' });
         }
+        setVerModelos(false);
     }, [supplierToEdit, isOpen]);
 
     if (!isOpen) return null;
@@ -391,6 +394,24 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
                         </select>
                     </div>
 
+                    {/* Cómo vienen sus facturas (Facturas Fase 2): con un modelo por
+                        tipo, el lector sabe qué factura está leyendo. */}
+                    {supplierToEdit?.id && (
+                        <div className="rounded-xl border border-[var(--glass-border)] p-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                                <p className="text-sm font-medium text-[var(--color-text)]">Modelos de factura</p>
+                                <p className="text-xs text-[var(--color-text-muted)]">Cómo vienen sus facturas, para leerlas sin errores</p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setVerModelos(true)}
+                                className="min-h-11 px-3 rounded-lg border border-[var(--color-primary)]/40 text-[var(--color-primary)] text-sm font-bold hover:bg-[var(--color-primary)]/10 transition-colors flex items-center gap-1.5 shrink-0"
+                            >
+                                <FileText size={16} /> Ver modelos
+                            </button>
+                        </div>
+                    )}
+
                     <div className="flex gap-3 justify-end pt-4">
                         <button
                             type="button"
@@ -409,6 +430,15 @@ const SupplierModal = ({ isOpen, onClose, onSave, supplierToEdit }) => {
                     </div>
                 </form>
             </div>
+            {/* Si el RUT se guarda desde la factura de ejemplo, el formulario de
+                atrás lo toma, para que «Guardar» no lo borre. */}
+            {verModelos && supplierToEdit?.id && (
+                <ModelosFacturaModal
+                    supplier={supplierToEdit}
+                    onClose={() => setVerModelos(false)}
+                    onRutGuardado={(rut) => setFormData((f) => ({ ...f, rut: mostrarRuts(rut) }))}
+                />
+            )}
         </div>
     );
 };

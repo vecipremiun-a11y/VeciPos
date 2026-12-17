@@ -15,8 +15,12 @@
 import { createClient } from '@libsql/client';
 import OpenAI from 'openai';
 import { getSession, isCompanyMember } from '../_lib/guard.js';
-import { ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, CUPO_MENSUAL } from '../_lib/aiGuards.js';
+import { ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, tienePermiso, CUPO_MENSUAL } from '../_lib/aiGuards.js';
 import { supplierOrderFromInvoice } from '../_lib/purchaseActions.js';
+import {
+    modelosParaLeer, bloqueDeModelos, esquemaConModelo,
+    ESQUEMA_MUESTRA, INSTRUCCIONES_MUESTRA, propuestaDesdeMuestra, rutDeLaMuestra,
+} from '../_lib/modelosFactura.js';
 
 const MODELO = 'gpt-5.6-luna';
 
@@ -118,7 +122,7 @@ export default async function handler(req, res) {
 
     try {
         const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
-        const { companyId, imagen } = body;
+        const { companyId, imagen, modo, supplierId } = body;
         if (!companyId) return res.status(400).json({ success: false, error: 'Falta companyId' });
         if (!imagen) return res.status(400).json({ success: false, error: 'Falta la imagen de la factura' });
 
@@ -152,11 +156,22 @@ export default async function handler(req, res) {
             });
         }
 
+        // Una factura de EJEMPLO para armar el modelo de un proveedor (Fase 2):
+        // no crea pedido, devuelve lo que entendió para que la persona lo revise.
+        if (modo === 'modelo') return await leerMuestra(res, turso, session, companyId, supplierId, imagen);
+
+        // Los modelos de factura guardados (migración 0050): la IA elige el que
+        // calza y el servidor verifica que sea del proveedor de la factura. Sin
+        // modelos, la lectura es exactamente la de antes.
+        let modelos = [];
+        try { modelos = await modelosParaLeer(turso, companyId); }
+        catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
+
         // ── Leer la factura ──────────────────────────────────────────────
         const openai = getOpenAI();
         const r = await openai.responses.create({
             model: MODELO,
-            instructions: INSTRUCCIONES,
+            instructions: INSTRUCCIONES + bloqueDeModelos(modelos),
             input: [{
                 role: 'user',
                 content: [
@@ -164,7 +179,7 @@ export default async function handler(req, res) {
                     { type: 'input_image', image_url: imagen, detail: 'auto' },
                 ],
             }],
-            text: { format: { type: 'json_schema', name: 'factura', schema: ESQUEMA, strict: true } },
+            text: { format: { type: 'json_schema', name: 'factura', schema: esquemaConModelo(ESQUEMA, modelos), strict: true } },
         });
 
         // Se cobra apenas la lectura vuelve, antes de mirar qué trajo. Una foto
@@ -209,6 +224,8 @@ export default async function handler(req, res) {
             rut: leido.rutEmisor || null,
             lineas: leido.lineas,
             numeroFactura: leido.numeroFactura,
+            modelos,
+            modeloElegido: leido.modelo || null,
         });
 
         if (!resultado.success) {
@@ -242,4 +259,59 @@ export default async function handler(req, res) {
         console.error('[ai/factura-pedido]', e);
         return res.status(500).json({ success: false, error: 'Error leyendo la factura: ' + e.message });
     }
+}
+
+// Factura de ejemplo → propuesta de modelo (Facturas Fase 2).
+//
+// Lee la foto para describir cómo está armada —columnas, en qué viene la
+// cantidad, si lleva IVA, unos renglones de ejemplo— y lo devuelve sin guardar
+// nada: el modelo lo guarda la persona después de revisarlo, desde la ficha del
+// proveedor. También dice si el RUT impreso ya es de este proveedor o de otro,
+// para no armar el modelo con la factura equivocada.
+async function leerMuestra(res, turso, session, companyId, supplierId, imagen) {
+    if (!(await tienePermiso(turso, session.uid, companyId, 'suppliers.edit'))) {
+        return res.status(403).json({ success: false, error: 'Tu usuario no puede editar proveedores. Pídeselo al dueño.' });
+    }
+    const prov = (await turso.execute({
+        sql: 'SELECT id, name FROM suppliers WHERE id = ? AND company_id = ?',
+        args: [Number(supplierId), companyId],
+    })).rows[0];
+    if (!prov) return res.status(400).json({ success: false, error: 'Ese proveedor no es de esta empresa' });
+
+    const r = await getOpenAI().responses.create({
+        model: MODELO,
+        instructions: INSTRUCCIONES_MUESTRA,
+        input: [{
+            role: 'user',
+            content: [
+                { type: 'input_text', text: `Factura de ejemplo del proveedor «${prov.name}».` },
+                { type: 'input_image', image_url: imagen, detail: 'auto' },
+            ],
+        }],
+        text: { format: { type: 'json_schema', name: 'modelo_factura', schema: ESQUEMA_MUESTRA, strict: true } },
+    });
+    // Se cobra igual que una factura: es una lectura de foto.
+    await registrarConsumo(turso, {
+        companyId, userId: session.uid, kind: 'foto',
+        uso: {
+            input: r.usage?.input_tokens || 0,
+            output: r.usage?.output_tokens || 0,
+            cached: r.usage?.input_tokens_details?.cached_tokens || 0,
+        },
+    });
+
+    let leido;
+    try { leido = JSON.parse(r.output_text); }
+    catch { return res.status(200).json({ success: false, error: 'No pude leer la factura. Prueba con una foto más nítida.' }); }
+    if (!leido?.columnas?.length && !leido?.ejemplo?.length) {
+        return res.status(200).json({ success: false, error: 'No encontré una tabla de productos en esa imagen. ¿Es una factura?' });
+    }
+
+    return res.status(200).json({
+        success: true,
+        propuesta: propuestaDesdeMuestra(leido),
+        tipoDocumento: leido.tipoDocumento || null,
+        proveedorImpreso: leido.proveedor || null,
+        rut: await rutDeLaMuestra(turso, companyId, prov.id, leido.rutEmisor),
+    });
 }
