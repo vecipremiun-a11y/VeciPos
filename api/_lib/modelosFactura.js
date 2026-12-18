@@ -27,10 +27,24 @@
 //   · knowledge       → lo que la IA investigó del proveedor y sus facturas
 //                       (con búsqueda en internet) y la persona revisó.
 
+//
+// Fase 3a (migración 0052), Kevin 18-dic-2026: «que Luna aprenda a comprender
+// las facturas». `learning` guarda lo que se aprendió de la factura de ejemplo
+// en la sesión con Luna (api/_lib/aprendizajeFactura.js). Al guardar, el
+// servidor vuelve a validar con el motor de costos: si la factura no quedó
+// comprendida y validada, el modelo queda «en revisión» y no se usa al leer,
+// para que un error de una factura no contamine las siguientes.
+//
+// Fase 3b, 18-dic-2026: al leer, el modelo viaja con su `learning`. El costo
+// de cada renglón lo arma el motor con la tasa aprendida de cada producto
+// (src/lib/costoFactura.js, costosConAprendizaje) y la caja de cada producto
+// sale de lo aprendido cuando el renglón no la trae escrita.
+
 import { tienePermiso } from './aiGuards.js';
 import { CAMPOS_RENGLON, ESQUEMA_TOTALES } from './esquemaColumnas.js';
 import { rutsDe, formatoRut, rutsPropios, proveedoresConRut } from './proveedorFactura.js';
 import { partesValidas, unidadesDelEmpaque, FORMATOS_CANTIDAD, PARTES_COSTO } from '../../src/lib/cuadreFactura.js';
+import { validarFactura, textoParaLeer, CLAVES_TOTAL } from '../../src/lib/costoFactura.js';
 
 export const CANTIDAD_EN = ['renglon', 'cajas', 'unidades'];
 export const IVA_MODOS = ['renglon', 'exenta'];
@@ -94,8 +108,100 @@ export function limpiarEjemplo(filas) {
     return filas.slice(0, TOPE_EJEMPLO).map(limpiarRenglon).filter((f) => f.descripcion);
 }
 
+const TOPE_APRENDIZAJE = 60_000;
+const lista = (v, max) => (Array.isArray(v) ? v.slice(0, max) : []);
+
+/**
+ * Lo aprendido en la sesión con Luna, tal como se guarda. Se valida de nuevo
+ * acá con el motor de costos: el estado no lo decide la pantalla.
+ *
+ * `a`: { lectura, comprension, historial } de la sesión. null si no hay.
+ */
+export function limpiarAprendizaje(a) {
+    if (!a || typeof a !== 'object' || !a.lectura || !a.comprension) return null;
+    const lect = a.lectura, c = a.comprension;
+    let v = null;
+    try { v = validarFactura({ lectura: lect, comprension: c }); } catch { /* datos rotos: queda en revisión */ }
+    const renglones = lista(lect.renglones, 150);
+    const productos = lista(c.renglones, 150).map((r) => {
+        const l = renglones[Number(r?.renglon) - 1] || {};
+        return {
+            codigo: linea(l.codigo, 40) || null,
+            descripcion: linea(l.descripcion, 160),
+            unidadMedida: linea(r?.unidadMedida, 20) || null,
+            unidadesPorCaja: numeroONulo(r?.unidadesPorCaja),
+            impuestos: lista(r?.impuestos, 6).map((x) => ({ clave: linea(x?.clave, 30), tasa: numeroONulo(x?.tasa), motivo: linea(x?.motivo, 300) }))
+                .filter((x) => x.clave && x.tasa != null),
+        };
+    }).filter((p) => p.descripcion);
+    const out = {
+        version: 1,
+        estado: v?.validado ? 'validado' : 'revision',
+        documento: {
+            tipo: linea(lect.documento?.tipo, 120), operacion: linea(lect.documento?.operacion, 200),
+            moneda: linea(lect.documento?.moneda, 20), pais: linea(lect.documento?.pais, 40),
+        },
+        columnas: lista(lect.columnas, 24).map((x) => ({ encabezado: linea(x?.encabezado, 60), contiene: linea(x?.contiene, 160) })),
+        // Fase 3b: cómo se llama cada total del pie («TOTAL ($)» es el neto). Sin
+        // los montos: es el formato, no esta factura.
+        pie: lista(lect.totales, 12).map((t) => ({ etiqueta: linea(t?.etiqueta, 80), clave: CLAVES_TOTAL.includes(t?.clave) ? t.clave : 'informativo' }))
+            .filter((t) => t.etiqueta),
+        operacion: c.operacion || null,
+        conceptos: lista(c.conceptos, 30),
+        impuestos: lista(c.impuestos, 10),
+        costo: c.costo || null,
+        productos,
+        conocimiento: c.conocimiento || null,
+        incognitas: lista(c.incognitas, 20),
+        conversacion: lista(a.historial, 40).map((h) => ({ de: h?.de === 'persona' ? 'persona' : 'luna', texto: String(h?.texto || '').slice(0, 2500) })),
+        fuentes: lista(c.fuentes, 20),
+        validacion: {
+            documento: v?.documento?.estado || 'sin_datos',
+            economia: v?.economia?.estado || 'revision',
+            pendientes: (v?.economia?.pendientes || []).map((p) => p.texto).slice(0, 12),
+            validado: Boolean(v?.validado),
+        },
+    };
+    // Que no crezca sin límite: primero se acorta la conversación.
+    if (JSON.stringify(out).length > TOPE_APRENDIZAJE) out.conversacion = out.conversacion.slice(-6);
+    if (JSON.stringify(out).length > TOPE_APRENDIZAJE) out.productos = out.productos.slice(0, 60);
+    if (JSON.stringify(out).length > TOPE_APRENDIZAJE) return { ...out, conceptos: [], incognitas: [], conversacion: [] };
+    return out;
+}
+
+/** ¿Es una sesión con Luna recién terminada ({ lectura, comprension, historial })? */
+const esSesion = (a) => Boolean(a && typeof a === 'object' && a.lectura && a.comprension);
+
+/**
+ * Lo aprendido que ya estaba guardado, como lo manda la pantalla al editar o
+ * probar un modelo. Solo para PROBAR (no se guarda): se queda con lo que usa
+ * el motor de costos.
+ */
+export function aprendizajeParaProbar(a) {
+    if (!a || typeof a !== 'object' || esSesion(a)) return null;
+    const tasa = (x) => ({ clave: linea(x?.clave, 30), tasa: numeroONulo(x?.tasa), motivo: linea(x?.motivo, 300) });
+    return {
+        estado: a.estado === 'validado' ? 'validado' : 'revision',
+        impuestos: lista(a.impuestos, 10).map((i) => ({
+            clave: linea(i?.clave, 30), nombre: linea(i?.nombre, 120), esIva: Boolean(i?.esIva),
+            porRenglonImpreso: Boolean(i?.porRenglonImpreso), base: i?.base === 'neto_flete' ? 'neto_flete' : 'neto',
+            etiquetaTotal: linea(i?.etiquetaTotal, 80), recuperable: ['si', 'no', 'preguntar'].includes(i?.recuperable) ? i.recuperable : 'preguntar',
+        })).filter((i) => i.clave),
+        productos: lista(a.productos, 150).map((x) => ({
+            codigo: linea(x?.codigo, 40) || null, descripcion: linea(x?.descripcion, 160),
+            unidadMedida: linea(x?.unidadMedida, 20) || null, unidadesPorCaja: numeroONulo(x?.unidadesPorCaja),
+            impuestos: lista(x?.impuestos, 6).map(tasa).filter((y) => y.clave && y.tasa != null),
+        })).filter((x) => x.descripcion),
+        costo: { incluyeFlete: a.costo?.incluyeFlete !== false },
+    };
+}
+
 /** Lo que manda la pantalla, listo para guardar. */
 export function limpiarModelo(m = {}) {
+    // Solo una sesión nueva trae `learning` ({ lectura, comprension,
+    // historial }). Editar un modelo no lo toca (undefined), aunque la pantalla
+    // mande de vuelta lo que ya estaba guardado: eso no se vuelve a escribir.
+    const learning = esSesion(m.learning) ? limpiarAprendizaje(m.learning) : undefined;
     return {
         name: linea(m.name, 40),
         howToRecognize: linea(m.howToRecognize, 300),
@@ -109,7 +215,8 @@ export function limpiarModelo(m = {}) {
         active: m.active === undefined ? true : Boolean(m.active),
         costParts: partesValidas(m.costParts),
         quantityFormat: FORMATOS_CANTIDAD.includes(m.quantityFormat) ? m.quantityFormat : 'numero',
-        knowledge: lineas(m.knowledge, TOPE_CONOCIMIENTO),
+        knowledge: lineas(m.knowledge || (learning ? textoParaLeer(learning) : ''), TOPE_CONOCIMIENTO),
+        learning,
     };
 }
 
@@ -134,10 +241,16 @@ function desdeFila(f) {
         costParts,
         quantityFormat: FORMATOS_CANTIDAD.includes(f.quantity_format) ? f.quantity_format : 'numero',
         knowledge: f.knowledge || '',
+        ...(f.learning !== undefined ? { learning: aprendizajeDeFila(f.learning) } : {}),
         ...(f.sample_image !== undefined ? { sampleImage: f.sample_image || null } : {}),
         ...(f.supplier_name !== undefined ? { supplierName: f.supplier_name, supplierRuts: rutsDe(f.supplier_rut).validos } : {}),
         updatedAt: f.updated_at || null,
     };
+}
+
+function aprendizajeDeFila(v) {
+    if (!v) return null;
+    try { return JSON.parse(v); } catch { return null; }
 }
 
 const miniaturaValida = (v) => typeof v === 'string' && v.startsWith('data:image/') && v.length <= TOPE_MINIATURA;
@@ -153,7 +266,7 @@ async function proveedorDeLaEmpresa(turso, companyId, supplierId) {
 }
 
 const SIN_PERMISO = 'Tu usuario no puede editar proveedores. Pídeselo al dueño.';
-const FALTA_MIGRACION = 'Falta actualizar la base para guardar modelos de factura (migraciones 0050 y 0051).';
+const FALTA_MIGRACION = 'Falta actualizar la base para guardar modelos de factura (migraciones 0050, 0051 y 0052).';
 
 // ── Acciones (facturaModelo.<clave>) ─────────────────────────────────────────
 
@@ -205,9 +318,17 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
             return { success: false, error: `Un proveedor puede tener hasta ${TOPE_POR_PROVEEDOR} modelos de factura.` };
         }
 
+        // Una factura que no quedó comprendida y validada no se usa al leer:
+        // queda guardada «en revisión» hasta que se complete.
+        const enRevision = m.learning !== undefined && m.learning?.estado !== 'validado';
+        const activo = m.active && !enRevision;
         const campos = [m.name, m.howToRecognize || null, m.quantityUnit, m.taxMode, m.pricesIncludeTax ? 1 : 0,
-            m.columns || null, m.skip || null, m.notes || null, JSON.stringify(m.example), m.active ? 1 : 0,
+            m.columns || null, m.skip || null, m.notes || null, JSON.stringify(m.example), activo ? 1 : 0,
             m.costParts.length ? JSON.stringify(m.costParts) : null, m.quantityFormat, m.knowledge || null];
+        // `learning` solo se escribe si viene una sesión nueva: así, sin la 0052,
+        // los modelos de antes se siguen guardando igual.
+        const conAprendizaje = m.learning !== undefined;
+        const aprendizaje = conAprendizaje ? [m.learning ? JSON.stringify(m.learning) : null] : [];
         const t = ahora();
         let fila;
         if (id) {
@@ -216,18 +337,19 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
                         name = ?, how_to_recognize = ?, quantity_unit = ?, tax_mode = ?, prices_include_tax = ?,
                         columns_text = ?, skip_text = ?, notes = ?, example = ?, active = ?,
                         cost_parts = ?, quantity_format = ?, knowledge = ?,
+                        ${conAprendizaje ? 'learning = ?,' : ''}
                         ${miniatura !== undefined ? 'sample_image = ?,' : ''} updated_at = ?
                       WHERE id = ? AND company_id = ? RETURNING *`,
-                args: [...campos, ...(miniatura !== undefined ? [miniatura] : []), t, id, companyId],
+                args: [...campos, ...aprendizaje, ...(miniatura !== undefined ? [miniatura] : []), t, id, companyId],
             })).rows[0];
         } else {
             fila = (await turso.execute({
                 sql: `INSERT INTO supplier_invoice_models (
                         company_id, supplier_id, name, how_to_recognize, quantity_unit, tax_mode, prices_include_tax,
                         columns_text, skip_text, notes, example, active, cost_parts, quantity_format, knowledge,
-                        sample_image, created_by, created_at, updated_at
-                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-                args: [companyId, prov.id, ...campos, miniatura ?? null, session?.uid ?? null, t, t],
+                        ${conAprendizaje ? 'learning,' : ''} sample_image, created_by, created_at, updated_at
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${conAprendizaje ? '?, ' : ''}?, ?, ?, ?) RETURNING *`,
+                args: [companyId, prov.id, ...campos, ...aprendizaje, miniatura ?? null, session?.uid ?? null, t, t],
             })).rows[0];
         }
         try {
@@ -237,7 +359,7 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
                     JSON.stringify({ id: Number(fila.id), supplierId: prov.id, name: m.name }), t],
             });
         } catch { /* la bitácora no frena el guardado */ }
-        return { success: true, modelo: desdeFila(fila) };
+        return { success: true, modelo: desdeFila(fila), enRevision };
     } catch (e) {
         if (sinTabla(e)) return { success: false, error: FALTA_MIGRACION };
         throw e;
@@ -288,10 +410,13 @@ export async function modelosParaLeer(turso, companyId) {
               LIMIT ${TOPE_EN_LECTURA}`,
         args: [companyId],
     });
-    try {
-        return (await consulta('m.cost_parts, m.quantity_format, m.knowledge,')).rows.map(desdeFila);
-    } catch (e) {
-        if (!sinTabla(e)) throw e;
+    // Con lo aprendido (0052); sin ella, con lo de la 0051; sin esa, lo de la 0050.
+    for (const extra of ['m.cost_parts, m.quantity_format, m.knowledge, m.learning,', 'm.cost_parts, m.quantity_format, m.knowledge,']) {
+        try {
+            return (await consulta(extra)).rows.map(desdeFila);
+        } catch (e) {
+            if (!sinTabla(e)) throw e;
+        }
     }
     try {
         return (await consulta('')).rows.map(desdeFila);
@@ -458,10 +583,16 @@ export function resolverModelo(modelos, clave, supplierId) {
  * 1.5L» no es una caja de 2. Si el costo es el de una unidad, no es una caja
  * aunque el modelo lo diga. Y sin nada con qué saber cuántas trae, vuelve
  * `sinDato` para avisarlo.
+ *
+ * `aprendido` (Fase 3b): cuántas trae la caja de ese producto según la factura
+ * de ejemplo que se estudió con Luna («INCA KOLA PET 2.5 1X6» = 6). Va después
+ * de la caja guardada y antes de lo que diga el renglón, y vale aunque el modelo
+ * no diga «en cajas»: Luna lo vio en ese producto.
  */
-export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empaqueLeido = '', descripcion = '') {
+export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empaqueLeido = '', descripcion = '', aprendido = null) {
     if (quantityUnit === 'unidades') return null;
-    if (quantityUnit !== 'cajas') return bulto;
+    const deLuna = Number(aprendido) >= 2 ? Math.round(Number(aprendido)) : null;
+    if (quantityUnit !== 'cajas' && !deLuna) return bulto;
     if (bulto?.seguro) return { ...bulto, porModelo: false };
     const base = Number(producto?.cost) || 0;
     if (base > 0 && costoLinea / base <= 1.1) return null;
@@ -469,6 +600,8 @@ export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empa
     const conModelo = (u) => ({ unidades: u, seguro: true, porModelo: true });
     const guardado = Number(producto?.units_per_box) || 0;
     if (guardado >= 2 && creible(guardado)) return conModelo(guardado);
+    if (deLuna && creible(deLuna)) return conModelo(deLuna);
+    if (quantityUnit !== 'cajas') return bulto;
     const marcado = unidadesDelEmpaque(empaqueLeido) || unidadesDelEmpaque(descripcion);
     if (marcado && (!(guardado >= 2) || marcado === guardado) && creible(marcado)) return conModelo(marcado);
     // Con costo guardado, la sugerencia de detectarBulto es el factor exacto.

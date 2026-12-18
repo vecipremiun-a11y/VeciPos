@@ -14,9 +14,17 @@
 //     sistema (src/lib/cuadreFactura.js) y con los totales revisa que cuadre.
 //     Kevin, 17-dic-2026: «es mejor dar un buen resultado que un mal resultado
 //     barato; somos responsables de los resultados».
+//
+// Fase 3b (18-dic-2026): la de columnas puede mirar la foto con Python
+// (`archivo`: la foto subida a OpenAI). Con la factura de Zona Franca —de lado
+// e impresa con puntos— es la diferencia entre leer bien 2 renglones de 10 o
+// los 10 (medido el 18-dic). Y devuelve cada impuesto del pie por separado
+// (`impuestosPie`), para comprobar el reparto de cada uno con lo aprendido.
 
 import { bloqueDeModelos, esquemaConModelo, ESQUEMA_MUESTRA, INSTRUCCIONES_MUESTRA } from './modelosFactura.js';
 import { CAMPOS_RENGLON, ESQUEMA_TOTALES } from './esquemaColumnas.js';
+import { claveModelo } from './modelosFactura.js';
+import { revisarDocumento, paraVolverAMirar, totalesDelLector, costosConAprendizaje } from '../../src/lib/costoFactura.js';
 
 export const MODELO = 'gpt-5.6-luna';
 // Cuánto piensa. 'high' en cada factura; el modelo de un proveedor se arma una
@@ -95,6 +103,23 @@ export const INSTRUCCIONES = [
 
 // ── La lectura de columnas (Fase 2b) ─────────────────────────────────────────
 
+// Fase 3b: cada impuesto distinto del IVA que el pie trae por separado. Con
+// el modelo aprendido, cada uno se compara con el reparto de SU impuesto (una
+// factura de CCU puede traer el ILA de la cerveza y el impuesto a las bebidas).
+export const ESQUEMA_IMPUESTOS_PIE = {
+    type: 'array',
+    description: 'Cada impuesto distinto del IVA impreso en el pie, por separado, con su nombre tal cual y su monto en pesos. [] si no hay',
+    items: {
+        type: 'object',
+        properties: {
+            etiqueta: { type: 'string', description: 'El nombre del impuesto tal cual está impreso ("IMPUESTOS ADICIONALES", "ILA 31,5 %")' },
+            valor: { type: 'number', description: 'El monto impreso, en pesos' },
+        },
+        required: ['etiqueta', 'valor'],
+        additionalProperties: false,
+    },
+};
+
 /** El esquema de lectura con los números de cada renglón y los totales del pie. */
 export function conColumnas(esquema) {
     const items = esquema.properties.lineas.items;
@@ -111,8 +136,9 @@ export function conColumnas(esquema) {
                 },
             },
             totales: ESQUEMA_TOTALES,
+            impuestosPie: ESQUEMA_IMPUESTOS_PIE,
         },
-        required: [...esquema.required, 'totales'],
+        required: [...esquema.required, 'totales', 'impuestosPie'],
     };
 }
 
@@ -123,29 +149,44 @@ export const INSTRUCCIONES_COLUMNAS = [
     'COLUMNAS IMPRESAS. Además de lo anterior, copiá cada número del renglón en su campo, TAL CUAL está impreso: `precioLista`, `descuentoPct`, `neto` (el total del renglón con el descuento), `flete`, `ivaMonto` y `adicional`. No hagas cuentas con ellos ni los cambies de columna: si la factura no tiene esa columna, null. Con esos números el sistema calcula el costo.',
     'Si la cantidad viene como cajas/sueltas ("1/0", "2/3"), en `cantidad` van las cajas y en `sueltas` las unidades sueltas.',
     'TOTALES: copiá en `totales` los del pie de la factura (TOTAL LISTA, DESCUENTOS, FLETES, NETO, IVA, ADICIONAL o ILA, TOTAL); null los que no aparecen. Con ellos el sistema revisa que la lectura cuadre.',
+    'IMPUESTOS DEL PIE: en `impuestosPie` copiá cada impuesto distinto del IVA que el pie trae por separado (impuesto adicional a las bebidas, ILA, impuesto específico), con su nombre tal cual y su monto. Si trae dos, van los dos; en `totales.adicional` va la suma. [] si no hay ninguno.',
     'Números chilenos: en los montos el punto separa los miles ("3.785" = 3785, "1.257" = 1257). En los porcentajes puede ser decimal ("26.64" = 26,64 %). Fijate en la columna.',
     'Antes de responder, revisá tu lectura renglón por renglón: precio × cantidad − descuento tiene que dar el neto, y la suma de los netos (y de los fletes) tiene que dar los totales del pie. Si algo no da, volvé a mirar la foto: casi siempre es un número mal leído.',
 ].join('\n');
 
 const USUARIO_LECTURA = 'Leé esta factura.';
 
+// Lo que se suma a las instrucciones cuando la IA puede abrir la foto con Python.
+export const INSTRUCCIONES_PYTHON = [
+    '',
+    'PYTHON: la foto también está en tu contenedor como /mnt/data/factura.jpg. Si está girada, borrosa, impresa con puntos o los números son chicos, girala, recortala y agrandala con Python antes de copiar cada número. Mirá de nuevo cualquier cifra que no distingas bien (3/8, 5/6, 1/7, 0/9). Los totales del pie también: agrandalos y copialos dígito por dígito; no los saques sumando los renglones.',
+    'Nunca ajustes un número para que una suma cuadre: si la suma no da, volvé a mirar la foto; si sigue sin dar, copiá lo que ves.',
+].join('\n');
+
 /**
  * Lo que se le manda a OpenAI para leer una factura.
  *
  * `columnas` = la lectura de la Fase 2b (con números por renglón, totales y
  * tiempo para pensar). Sin `columnas`, la de siempre, idéntica a la v4.1.
+ * `archivo` (Fase 3b, solo con columnas): la foto ya subida a OpenAI; la IA la
+ * ve y además la puede girar y agrandar con Python.
  */
-export function pedidoLectura({ imagen, modelos = [], columnas = false }) {
+export function pedidoLectura({ imagen, archivo = null, modelos = [], columnas = false }) {
+    const python = Boolean(columnas && archivo);
     return {
         model: MODELO,
         instructions: (columnas ? INSTRUCCIONES + '\n' + INSTRUCCIONES_COLUMNAS : INSTRUCCIONES)
+            + (python ? INSTRUCCIONES_PYTHON : '')
             + bloqueDeModelos(modelos, { columnas }),
         ...(columnas ? { reasoning: { effort: ESFUERZO_LECTURA } } : {}),
+        ...(python ? { tools: [{ type: 'code_interpreter', container: { type: 'auto', file_ids: [archivo] } }] } : {}),
         input: [{
             role: 'user',
             content: [
                 { type: 'input_text', text: USUARIO_LECTURA },
-                { type: 'input_image', image_url: imagen, detail: columnas ? 'high' : 'auto' },
+                python
+                    ? { type: 'input_image', file_id: archivo, detail: 'high' }
+                    : { type: 'input_image', image_url: imagen, detail: columnas ? 'high' : 'auto' },
             ],
         }],
         text: { format: { type: 'json_schema', name: 'factura', schema: esquemaConModelo(columnas ? ESQUEMA_COLUMNAS : ESQUEMA, modelos), strict: true } },
@@ -194,6 +235,72 @@ export function pedidoMuestra({ imagen, proveedor, anterior = null, explicacion 
     };
 }
 
+// ── La segunda mirada al cargar (Fase 3b) ────────────────────────────────────
+//
+// Medido el 18-dic con la factura de Zona Franca: con Python el lector copió
+// bien los 10 renglones, pero leyó $12.533 de impuesto adicional donde dice
+// $12.363, y no copió el neto. Las cuentas lo delatan: el impuesto repartido
+// con la tasa aprendida de cada producto da $12.363. Igual que en la sesión con
+// Luna, se le pide UNA vez que vuelva a mirar solo esas cifras.
+
+const plata = (v) => '$' + new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 }).format(v);
+
+/**
+ * Lo que no coincide en una lectura, en palabras para la IA. [] si está bien.
+ *
+ * Cuenta lo que es un número mal leído: un renglón que no da con su propio
+ * precio y, con un modelo aprendido (un formato que ya se sabe que cuadra), una
+ * suma de renglones que no da con el pie o un impuesto repartido con lo
+ * aprendido que no da lo que se copió. Sin modelo aprendido las sumas no
+ * cuentan: el lector deja afuera fletes y envases, y la suma no tiene por qué
+ * dar. El total a pagar nunca cuenta: con depósito de envases no da y está bien.
+ */
+export function queVolverAMirar(leido, modelos = []) {
+    if (!leido?.lineas?.length) return [];
+    const totales = totalesDelLector(leido.totales, leido.impuestosPie);
+    const rev = revisarDocumento({ renglones: leido.lineas, totales });
+    const clave = String(leido.modelo || '').trim().toUpperCase();
+    const modelo = clave ? (modelos || []).find((m) => claveModelo(m) === clave) : null;
+    const a = modelo?.learning?.productos?.length ? modelo.learning : null;
+    const sumas = a ? rev.controles.filter((c) => c.nivel === 'error' && c.clave !== 'total') : [];
+    const obs = paraVolverAMirar({ ...rev, controles: sumas, dudas: [] });
+    if (a?.impuestos?.length) {
+        const m = costosConAprendizaje({ lineas: rev.lineas, totales: leido.totales, impuestosPie: leido.impuestosPie, aprendizaje: a, exenta: modelo.taxMode === 'exenta' });
+        const todosConocidos = !m.nuevos.some((n) => n.estado !== 'deducido');
+        for (const i of m.impuestos) {
+            if (i.impreso == null && i.repartido > 0) {
+                obs.push(`No copiaste el total de «${i.nombre}» del pie. Repartido con la tasa de cada producto da ${plata(i.repartido)}: buscalo y copialo tal cual en impuestosPie y en totales.adicional.`);
+            } else if (!i.ok && todosConocidos) {
+                obs.push(`«${i.nombre}» repartido con la tasa aprendida de cada producto da ${plata(i.repartido)} y en el pie copiaste ${plata(i.impreso)}. Volvé a mirar ese total y el total a pagar, dígito por dígito.`);
+            }
+        }
+    }
+    const neto = (a?.pie || []).find((x) => x.clave === 'neto');
+    if (neto && leido.totales?.neto == null) obs.push(`No copiaste el neto del pie: en esta factura es «${neto.etiqueta}». Va en totales.neto.`);
+    return obs;
+}
+
+/** El pedido para la segunda mirada: sigue la lectura anterior, con lo que hay que revisar. */
+export function pedidoSegundaMirada({ base, previo, observaciones }) {
+    const { input: _primera, ...resto } = base;
+    return {
+        ...resto,
+        previous_response_id: previo,
+        input: [{
+            role: 'user',
+            content: [{
+                type: 'input_text',
+                text: [
+                    'Revisé tu lectura con las cuentas y esto no coincide:',
+                    ...observaciones.map((o) => `- ${o}`),
+                    '',
+                    'Volvé a mirar en la foto SOLO esas cifras (con Python: girá, recortá y agrandá). Corregí lo que esté mal copiado y devolvé la factura completa. Si al mirar de nuevo la cifra es la que copiaste, dejala: nunca cambies un número para que la cuenta cuadre.',
+                ].join('\n'),
+            }],
+        }],
+    };
+}
+
 /** Las búsquedas en internet que hizo la IA, para mostrarlas y cobrarlas. */
 export function busquedasDe(r) {
     const out = [];
@@ -213,5 +320,13 @@ export function usoDe(r) {
         output: r?.usage?.output_tokens || 0,
         cached: r?.usage?.input_tokens_details?.cached_tokens || 0,
         busquedas: busquedasDe(r).length,
+        contenedores: contenedoresDe(r),
     };
+}
+
+/** Cuántos contenedores de Python abrió la IA (se cobran aparte). */
+export function contenedoresDe(r) {
+    const ids = new Set();
+    for (const o of r?.output || []) if (o?.type === 'code_interpreter_call' && o.container_id) ids.add(o.container_id);
+    return ids.size;
 }

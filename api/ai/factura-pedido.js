@@ -29,25 +29,48 @@
 // investiga y propone el modelo), 'corregir' (rehace el modelo con lo que
 // explica la persona), 'probar' (lee la factura con un modelo sin guardar y
 // muestra cómo quedaría, sin crear nada) y 'estado'.
+//
+// Fase 3a (18-dic-2026): 'aprender' y 'conversar'. La factura de ejemplo se
+// estudia por etapas —leerla entera con Python, volver a mirar lo que no
+// cuadra, comprenderla investigando, revisar el reparto de los impuestos— y
+// después se conversa con Luna sobre ella (api/_lib/aprendizajeFactura.js).
+// Cada etapa es una respuesta de OpenAI en segundo plano; al terminar una, la
+// consulta de estado encarga la siguiente.
+//
+// Fase 3b (18-dic-2026): al cargar una factura con un modelo aprendido, el
+// costo de cada renglón sale de lo aprendido (la tasa de cada producto) y se
+// comprueba contra el pie; lo que no cierra vuelve como duda. Una sesión que se
+// dejó a medias (se cerró la ventana) sigue cuando la pantalla vuelve a
+// preguntar: el tope es por etapa, no por sesión.
 
 import { createClient } from '@libsql/client';
 import { randomUUID } from 'node:crypto';
-import OpenAI from 'openai';
+import OpenAI, { toFile } from 'openai';
 import { getSession, isCompanyMember } from '../_lib/guard.js';
 import {
     ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, tienePermiso, CUPO_MENSUAL, TOPE_POR_MIN,
 } from '../_lib/aiGuards.js';
 import { supplierOrderFromInvoice } from '../_lib/purchaseActions.js';
 import {
-    modelosParaLeer, limpiarModelo, claveModelo, propuestaDesdeMuestra, muestraDesdeLectura, rutDeLaMuestra,
+    modelosParaLeer, limpiarModelo, claveModelo, propuestaDesdeMuestra, muestraDesdeLectura, rutDeLaMuestra, modelosFacturaActions,
+    aprendizajeParaProbar,
 } from '../_lib/modelosFactura.js';
-import { pedidoLectura, pedidoMuestra, usoDe, busquedasDe } from '../_lib/lectorFactura.js';
+import { pedidoLectura, pedidoMuestra, usoDe, busquedasDe, queVolverAMirar, pedidoSegundaMirada } from '../_lib/lectorFactura.js';
+import { primerPaso, avanzar, conocidoDe, ARCHIVO } from '../_lib/aprendizajeFactura.js';
 import { rutsDe } from '../_lib/proveedorFactura.js';
 import { cuadrarFactura, corregirCantidades } from '../../src/lib/cuadreFactura.js';
 
-const MODOS = new Set(['leer', 'modelo', 'corregir', 'probar']);
-// Una lectura que no termina en 15 minutos se da por perdida.
+const MODOS = new Set(['leer', 'modelo', 'corregir', 'probar', 'aprender', 'conversar']);
+// Los modos que van por etapas.
+const SESIONES = new Set(['aprender', 'conversar']);
+// Una lectura que no termina en 15 minutos se da por perdida. En una sesión de
+// aprendizaje el tope es por etapa (la de comprender investiga): así una sesión
+// que se retoma horas después no se corta por lo que tardó antes.
 const TOPE_ESPERA_MS = 15 * 60_000;
+const TOPE_ETAPA_MS = 15 * 60_000;
+// La foto de una sesión se borra al terminar; si la sesión se abandona, OpenAI
+// la borra sola al día siguiente.
+const VIDA_FOTO_S = 24 * 3600;
 // Si el servidor se cortó a mitad de procesar, la fila queda trabada.
 const TRABADA_MS = 3 * 60_000;
 const VIDA_TRABAJOS_MS = 7 * 24 * 3600_000;
@@ -144,6 +167,9 @@ export default async function handler(req, res) {
         if (modo === 'corregir' && !String(explicacion || '').trim()) {
             return res.status(400).json({ success: false, error: 'Escribe qué hay que corregir.' });
         }
+        if (modo === 'conversar' && (!String(body.mensaje || '').trim() || !body.lectura?.renglones?.length)) {
+            return res.status(400).json({ success: false, error: 'Escribe tu mensaje para Luna.' });
+        }
 
         // Las versiones de la app que no saben esperar: lo de la v4.1.
         if (!espera) {
@@ -152,7 +178,10 @@ export default async function handler(req, res) {
             return res.status(200).json({ success: false, error: 'Actualiza la app para usar esta opción.' });
         }
 
-        const pedido = await armarPedido(turso, companyId, modo, { imagen, prov, modelo: body.modelo, explicacion });
+        const pedido = await armarPedido(turso, companyId, modo, {
+            imagen, prov, modelo: body.modelo, explicacion,
+            sesion: SESIONES.has(modo) ? body : null,
+        });
         const encargado = await encargar(turso, session, companyId, modo, prov?.id ?? null, pedido);
         if (encargado) return res.status(200).json(encargado);
 
@@ -168,14 +197,44 @@ export default async function handler(req, res) {
 
 // ── Qué se le pide a la IA en cada modo ─────────────────────────────────────
 
-export async function armarPedido(turso, companyId, modo, { imagen, prov, modelo, explicacion }) {
+export async function armarPedido(turso, companyId, modo, { imagen, prov, modelo, explicacion, sesion }) {
+    if (SESIONES.has(modo)) {
+        // Lo que ya se sabe del proveedor por sus otros modelos.
+        let conocido = '';
+        try {
+            const r = await modelosFacturaActions.list(turso, companyId, null, { supplierId: prov.id });
+            conocido = conocidoDe(r?.modelos || [], modelo?.id || null, await respuestasDeLaEmpresa(turso, companyId));
+        } catch (e) { console.error('[ai/factura-pedido] conocido', e.message); }
+        const base = { proveedor: { id: prov.id, name: prov.name }, conocido, historial: historialLimpio(sesion?.historial) };
+        const params = modo === 'aprender'
+            ? { ...base, etapa: 'lectura' }
+            : {
+                ...base,
+                etapa: 'comprension',
+                lectura: sesion.lectura,
+                analisisAnterior: sesion.analisis || null,
+                mensaje: String(sesion.mensaje).trim().slice(0, 2000),
+                tipoMensaje: sesion.tipoMensaje === 'correccion' ? 'correccion' : 'respuesta',
+            };
+        // La foto se sube como archivo, para que Python la pueda abrir.
+        return {
+            subir: imagen,
+            armar: (archivo) => {
+                const guardar = { ...params, archivo };
+                return { openai: primerPaso(guardar), guardar };
+            },
+        };
+    }
     if (modo === 'leer') {
         // Los modelos de factura guardados: la IA elige el que calza y el
         // servidor verifica que sea del proveedor de la factura.
         let modelos = [];
         try { modelos = await modelosParaLeer(turso, companyId); }
         catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
-        return { openai: pedidoLectura({ imagen, modelos, columnas: true }), guardar: {} };
+        // Fase 3b: la foto se sube para que la IA la pueda girar y agrandar con
+        // Python. Si no se puede subir, se lee como antes (`openai`).
+        return conPython(pedidoLectura({ imagen, modelos, columnas: true }), {},
+            (archivo) => pedidoLectura({ imagen, archivo, modelos, columnas: true }), imagen);
     }
     if (modo === 'modelo') return { openai: pedidoMuestra({ imagen, proveedor: prov.name }), guardar: {} };
     if (modo === 'corregir') {
@@ -187,12 +246,68 @@ export async function armarPedido(turso, companyId, modo, { imagen, prov, modelo
     }
     // probar: el modelo como está en la pantalla, todavía sin guardar.
     const temporal = modeloDePrueba(modelo, prov);
-    return { openai: pedidoLectura({ imagen, modelos: [temporal], columnas: true }), guardar: { modelo: temporal } };
+    return conPython(pedidoLectura({ imagen, modelos: [temporal], columnas: true }), { modelo: temporal },
+        (archivo) => pedidoLectura({ imagen, archivo, modelos: [temporal], columnas: true }), imagen);
+}
+
+/** Un pedido que sube la foto para Python y, si no se puede, va sin ella. */
+function conPython(openai, guardar, conArchivo, imagen) {
+    return { openai, guardar, subir: imagen, armar: (archivo) => ({ openai: conArchivo(archivo), guardar: { ...guardar, archivo } }) };
+}
+
+/**
+ * Lo que la empresa ya le contestó a Luna con cualquier proveedor (si recupera
+ * un impuesto, cómo trabaja): no se le vuelve a preguntar. Sin la 0052, nada.
+ */
+async function respuestasDeLaEmpresa(turso, companyId) {
+    try {
+        const r = await turso.execute({
+            sql: 'SELECT learning FROM supplier_invoice_models WHERE company_id = ? AND learning IS NOT NULL ORDER BY updated_at DESC LIMIT 30',
+            args: [companyId],
+        });
+        const out = [];
+        for (const f of r.rows) {
+            try { out.push(...(JSON.parse(f.learning)?.conocimiento?.empresa || [])); } catch { /* uno roto no frena */ }
+        }
+        return out;
+    } catch (e) {
+        if (sinTabla(e)) return [];
+        throw e;
+    }
+}
+
+/** La conversación que manda la pantalla: solo texto, y no más de 40 mensajes. */
+function historialLimpio(h) {
+    if (!Array.isArray(h)) return [];
+    return h.slice(-40)
+        .map((m) => ({ de: m?.de === 'persona' ? 'persona' : 'luna', texto: String(m?.texto || '').trim().slice(0, 2500), ...(m?.tipo ? { tipo: String(m.tipo).slice(0, 20) } : {}) }))
+        .filter((m) => m.texto);
+}
+
+/** La foto de la pantalla (data URL) como archivo para OpenAI. */
+async function subirFoto(cliente, imagen) {
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/i.exec(String(imagen || ''));
+    if (!m) throw new Error('La imagen no tiene un formato válido');
+    const f = await cliente.files.create({
+        file: await toFile(Buffer.from(m[2], 'base64'), ARCHIVO, { type: m[1] }),
+        purpose: 'user_data',
+        expires_after: { anchor: 'created_at', seconds: VIDA_FOTO_S },
+    });
+    return f.id;
+}
+
+/** Borra la foto de OpenAI al terminar la sesión. Si no se puede, OpenAI la guarda igual sin usarla. */
+async function borrarFoto(cliente, archivo) {
+    if (!archivo) return;
+    try { await cliente.files.delete(archivo); } catch (e) { console.error('[ai/factura-pedido] borrar foto', e.message); }
 }
 
 function modeloDePrueba(modelo, prov) {
+    const limpio = limpiarModelo(modelo || {});
     return {
-        ...limpiarModelo(modelo || {}),
+        ...limpio,
+        // Lo aprendido: el de la sesión en curso, o el que ya estaba guardado.
+        learning: limpio.learning || aprendizajeParaProbar(modelo?.learning) || null,
         id: Number(modelo?.id) || 0,
         supplierId: prov.id,
         supplierName: prov.name,
@@ -206,7 +321,8 @@ function modeloDePrueba(modelo, prov) {
  * Encarga la lectura a OpenAI. null si la base no tiene la tabla de trabajos.
  * `cliente`: el de OpenAI (las pruebas pasan uno de mentira).
  */
-export async function encargar(turso, session, companyId, modo, supplierId, { openai: params, guardar }, cliente = null) {
+export async function encargar(turso, session, companyId, modo, supplierId, pedido, cliente = null) {
+    let { openai: params, guardar } = pedido;
     const id = randomUUID();
     const t = ahora();
     try {
@@ -235,18 +351,32 @@ export async function encargar(turso, session, companyId, modo, supplierId, { op
         });
     } catch { /* la limpieza no frena la lectura */ }
 
+    const ai = cliente || getOpenAI();
     let r;
     try {
-        r = await (cliente || getOpenAI()).responses.create({ ...params, background: true });
+        if (pedido.subir) {
+            // Primero la foto, después el pedido que la usa. Una lectura que la
+            // puede hacer sin Python (`openai`) sigue sin ella si no se pudo subir;
+            // una sesión de aprendizaje, no.
+            let archivo = null;
+            try { archivo = await subirFoto(ai, pedido.subir); }
+            catch (e) {
+                if (!params) throw e;
+                console.error('[ai/factura-pedido] subir foto', e.message);
+            }
+            if (archivo) ({ openai: params, guardar } = pedido.armar(archivo));
+        }
+        r = await ai.responses.create({ ...params, background: true });
     } catch (e) {
+        await borrarFoto(ai, guardar?.archivo);
         await marcarError(turso, id, 'No se pudo encargar la lectura. Vuelve a intentarlo.');
         throw e;
     }
     await turso.execute({
-        sql: "UPDATE ai_invoice_jobs SET response_id = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
-        args: [r.id, ahora(), id],
+        sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
+        args: [r.id, JSON.stringify(guardar || {}), ahora(), id],
     });
-    return { success: true, pendiente: true, trabajo: id, segundos: 0 };
+    return { success: true, pendiente: true, trabajo: id, segundos: 0, ...(guardar?.etapa ? { etapa: guardar.etapa } : {}) };
 }
 
 async function marcarError(turso, id, mensaje) {
@@ -282,60 +412,130 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
     if (job.status === 'listo') return JSON.parse(job.result);
     if (job.status === 'error') return { success: false, error: job.result || 'No se pudo leer la factura.' };
 
+    let params = {};
+    try { params = JSON.parse(job.params || '{}'); } catch { /* sin parámetros */ }
+    const sesion = SESIONES.has(job.mode);
     const segundos = Math.round((Date.now() - Date.parse(job.created_at)) / 1000);
-    const pendiente = { success: true, pendiente: true, trabajo: job.id, segundos };
+    const pendiente = { success: true, pendiente: true, trabajo: job.id, segundos, ...(sesion ? { etapa: params.etapa } : {}) };
+    const openai = cliente || getOpenAI();
     if (job.status !== 'pendiente') {
         if (Date.now() - Date.parse(job.updated_at) > TRABADA_MS) {
             const error = 'La lectura se cortó. Vuelve a intentarlo.';
             await marcarError(turso, job.id, error);
+            await borrarFoto(openai, params.archivo);
             return { success: false, error };
         }
         return pendiente;
     }
 
-    const openai = cliente || getOpenAI();
     const r = await openai.responses.retrieve(job.response_id);
     if (r.status === 'queued' || r.status === 'in_progress') {
-        if (Date.now() - Date.parse(job.created_at) > TOPE_ESPERA_MS) {
+        // En una sesión, desde que se encargó ESTA etapa (updated_at).
+        const desde = Date.parse(sesion ? job.updated_at : job.created_at);
+        if (Date.now() - desde > (sesion ? TOPE_ETAPA_MS : TOPE_ESPERA_MS)) {
             try { await openai.responses.cancel(job.response_id); } catch { /* ya no importa */ }
             const error = 'La lectura tardó demasiado. Vuelve a intentarlo con una foto más nítida.';
             await marcarError(turso, job.id, error);
+            await borrarFoto(openai, params.archivo);
             return { success: false, error };
         }
         return pendiente;
     }
 
-    // Terminó. La toma quien llegue primero; el resto sigue esperando.
+    // Terminó. La toma quien llegue primero; el resto sigue esperando. Con
+    // etapas, solo vale para la respuesta de ESTA etapa: una consulta que llega
+    // tarde con la etapa anterior no la vuelve a procesar.
     const tomada = await turso.execute({
-        sql: "UPDATE ai_invoice_jobs SET status = 'procesando', updated_at = ? WHERE id = ? AND status = 'pendiente'",
-        args: [ahora(), job.id],
+        sql: "UPDATE ai_invoice_jobs SET status = 'procesando', updated_at = ? WHERE id = ? AND status = 'pendiente' AND response_id = ?",
+        args: [ahora(), job.id, job.response_id],
     });
     if (!tomada.rowsAffected) return pendiente;
 
     let salida;
     try {
         // Se cobra apenas la lectura vuelve, antes de mirar qué trajo (como siempre).
-        if (r.usage) await registrarConsumo(turso, { companyId, userId: session.uid, kind: 'foto', uso: usoDe(r) });
-        if (r.status !== 'completed') {
+        // Una sesión descuenta los créditos de una foto en su primera etapa; las
+        // siguientes anotan lo que costaron, sin créditos (como «sigue» en VECI).
+        // Lo mismo la segunda mirada de una lectura.
+        const primera = !params.cobrada;
+        if (r.usage) {
+            await registrarConsumo(turso, { companyId, userId: session.uid, kind: primera ? 'foto' : 'sigue', uso: usoDe(r) });
+        }
+        if (r.status !== 'completed' && params.primera) {
+            // La segunda mirada no terminó: vale la primera lectura.
+            salida = await procesar(turso, session, companyId, job, { output_text: params.primera });
+        } else if (r.status !== 'completed') {
             salida = {
                 success: false,
                 error: r.status === 'incomplete'
                     ? 'La lectura quedó a medias. Prueba con una foto más nítida.'
                     : 'No se pudo leer la factura. Vuelve a intentarlo.',
             };
+        } else if (sesion) {
+            const paso = avanzar(params, r);
+            if (paso.siguiente) {
+                const nueva = { ...paso.params, cobrada: true, busquedas: [...(params.busquedas || []), ...busquedasDe(r)] };
+                const nr = await openai.responses.create({ ...paso.siguiente.openai, background: true });
+                await turso.execute({
+                    sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
+                    args: [nr.id, JSON.stringify(nueva), ahora(), job.id],
+                });
+                return { ...pendiente, etapa: paso.siguiente.etapa };
+            }
+            salida = paso.final;
+            if (salida.success) {
+                salida.busquedas = [...(params.busquedas || []), ...busquedasDe(r)];
+                if (job.mode === 'aprender') {
+                    salida.rut = await rutDeLaMuestra(turso, companyId, Number(job.supplier_id), salida.aprendizaje.lectura?.documento?.rutEmisor);
+                }
+            }
         } else {
+            // Fase 3b: si las cuentas delatan un número mal leído, una segunda mirada.
+            const mirada = await segundaMirada(turso, companyId, job, r, params);
+            if (mirada) {
+                const nr = await openai.responses.create({ ...mirada, background: true });
+                await turso.execute({
+                    sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
+                    args: [nr.id, JSON.stringify({ ...params, revisada: true, cobrada: true, primera: r.output_text }), ahora(), job.id],
+                });
+                return { ...pendiente, etapa: 'revision' };
+            }
             salida = await procesar(turso, session, companyId, job, r);
         }
     } catch (e) {
         console.error('[ai/factura-pedido] procesar', e);
         salida = { success: false, error: 'Error leyendo la factura: ' + e.message };
     }
+    await borrarFoto(openai, params.archivo);
     salida.segundos = segundos;
     await turso.execute({
         sql: "UPDATE ai_invoice_jobs SET status = 'listo', result = ?, updated_at = ? WHERE id = ?",
         args: [JSON.stringify(salida), ahora(), job.id],
     });
     return salida;
+}
+
+/**
+ * ¿Hay que volver a mirar la factura antes de cargarla? Una sola vez, y solo si
+ * la IA tiene la foto para Python. Devuelve el pedido a OpenAI, o null.
+ */
+async function segundaMirada(turso, companyId, job, r, params) {
+    if (params.revisada || !params.archivo || !['leer', 'probar'].includes(job.mode)) return null;
+    let leido;
+    try { leido = JSON.parse(r.output_text); } catch { return null; }
+    let modelos = [];
+    if (job.mode === 'probar') modelos = params.modelo ? [params.modelo] : [];
+    else {
+        try { modelos = await modelosParaLeer(turso, companyId); }
+        catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
+    }
+    const observaciones = queVolverAMirar(leido, modelos);
+    if (!observaciones.length) return null;
+    return pedidoSegundaMirada({
+        base: pedidoLectura({ archivo: params.archivo, modelos, columnas: true }),
+        previo: r.id,
+        observaciones,
+    });
 }
 
 async function procesar(turso, session, companyId, job, r) {
@@ -400,6 +600,8 @@ async function procesarLectura(turso, session, companyId, leido, modelos) {
         numeroFactura: leido.numeroFactura,
         modelos,
         modeloElegido: leido.modelo || null,
+        totales: leido.totales || null,
+        impuestosPie: leido.impuestosPie || [],
     });
     const cuadre = cuadreDe(leido, {
         exenta: resultado.modeloFactura?.iva === 'exenta',
@@ -413,13 +615,15 @@ async function procesarLectura(turso, session, companyId, leido, modelos) {
             leido: { proveedor: leido.proveedor, numeroFactura: leido.numeroFactura, renglones: leido.lineas.length },
             sinEmparejar: resultado.sinEmparejar || [],
             cuadre,
+            costoAprendido: resultado.costoAprendido || null,
         };
     }
 
     // El neto impreso contra el neto de lo que entró: si no coinciden, algo
     // quedó afuera y conviene decirlo con números, no solo con una lista.
     // Se compara neto contra neto — el total del pedido va con IVA.
-    const diferencia = leido.totalNeto > 0 ? Math.round(leido.totalNeto - resultado.totalNeto) : null;
+    // Los impuestos que entraron al costo (Fase 3b) no son parte del neto impreso.
+    const diferencia = leido.totalNeto > 0 ? Math.round(leido.totalNeto - (resultado.totalNeto - (resultado.impuestosEnCosto || 0))) : null;
 
     return {
         success: true,
@@ -452,6 +656,8 @@ async function procesarPrueba(turso, session, companyId, leido, modelo) {
         modeloElegido: claveModelo(modelo),
         simular: true,
         supplierIdForzado: modelo.supplierId,
+        totales: leido.totales || null,
+        impuestosPie: leido.impuestosPie || [],
     });
     return {
         success: true,
@@ -464,6 +670,7 @@ async function procesarPrueba(turso, session, companyId, leido, modelo) {
             cajasSinDato: resultado.cajasSinDato || [],
             corregidas: resultado.corregidas || [],
             totalNeto: resultado.totalNeto || 0,
+            costoAprendido: resultado.costoAprendido || null,
             error: resultado.success ? null : resultado.error,
         },
         // ¿La IA lo reconoció sola? Si no, «Cómo se reconoce» no alcanza.

@@ -7,6 +7,7 @@ import { achicarImagen } from '../lib/dictado';
 import { leerFacturaConIA, reloj, queHace } from '../lib/lecturaFactura';
 import { formatCurrency } from '../utils/formatCurrency';
 import CuadreFactura from './CuadreFactura';
+import CostoAprendido, { ImpuestosDelItem } from './CostoAprendido';
 import { toast } from '../lib/toast';
 import { dataApiCall } from '../lib/dataApi';
 import { formatRut } from '../utils/rutValidation';
@@ -22,6 +23,10 @@ import { formatRut } from '../utils/rutValidation';
 // semanas después, cuando el stock no cuadra. Por eso los que quedaron afuera
 // van primero, con el motivo, y la diferencia contra el total impreso en la
 // factura se muestra en plata.
+//
+// Fase 3b: con un modelo aprendido con Luna, el costo de cada producto lleva su
+// impuesto con su tasa, y lo que no cierra con el pie se muestra como duda
+// (CostoAprendido) antes de pasar el pedido a compra.
 
 const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
     const { activeCompanyId, currentCurrency, addItemsToSupplierOrder, setItemPackSupplierOrder } = useStore();
@@ -33,6 +38,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
     const [enlazando, setEnlazando] = useState(null);  // "posición:idProducto" en curso
     const [aplicandoCaja, setAplicandoCaja] = useState(null);  // id de producto en curso
     const [segundos, setSegundos] = useState(0);         // lo que lleva pensando la IA
+    const [etapa, setEtapa] = useState(null);            // 'revision': la segunda mirada
 
     // Evita que una respuesta que llega tarde escriba sobre una pantalla ya
     // cerrada: leer una factura tarda, y el usuario puede cerrar mientras tanto.
@@ -79,7 +85,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                 // la app a offline.
                 const data = await leerFacturaConIA(
                     { companyId: activeCompanyId, imagen: foto.dataUrl },
-                    { onEspera: (s) => vivo.current && setSegundos(s), sigue: () => vivo.current },
+                    { onEspera: (s, e) => { if (vivo.current) { setSegundos(s); setEtapa(e || null); } }, sigue: () => vivo.current },
                 );
                 if (!vivo.current) return;
 
@@ -174,6 +180,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
             renglon: linea.renglon,
             desdeFactura: linea.descripcion,
             codigoProveedor: linea.codigo || null,
+            ...(linea.dudaCosto ? { dudaCosto: linea.dudaCosto } : {}),
         }]);
 
         if (!vivo.current) return;
@@ -202,8 +209,11 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
         setResultado(prev => {
             if (!prev) return prev;
             const netoNuevo = (prev.totalNeto || 0) + linea.costo * linea.cantidad;
+            // Los impuestos que van en el costo (Fase 3b) no son parte del neto impreso.
+            const impuestos = (prev.impuestosEnCosto || 0) + (linea.impuestoEnCosto || 0);
             return {
                 ...prev,
+                impuestosEnCosto: impuestos,
                 emparejados: (prev.emparejados || 0) + 1,
                 // En su lugar según el renglón de la factura, igual que en el pedido.
                 items: [...(prev.items || []), {
@@ -212,6 +222,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                     desdeFactura: linea.descripcion,
                     cantidad: linea.cantidad,
                     costo: linea.costo,
+                    ...(linea.dudaCosto ? { dudaCosto: linea.dudaCosto } : {}),
                 }].sort((a, b) => (Number(a.renglon) || Infinity) - (Number(b.renglon) || Infinity)),
                 // El total lo manda el servidor, que es quien recalculó el pedido.
                 total: Number(r.total_amount) || prev.total,
@@ -220,7 +231,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                 factura: prev.factura && {
                     ...prev.factura,
                     diferencia: prev.factura.totalImpreso > 0
-                        ? Math.round(prev.factura.totalImpreso - netoNuevo)
+                        ? Math.round(prev.factura.totalImpreso - (netoNuevo - impuestos))
                         : null,
                 },
             };
@@ -260,9 +271,9 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                 <p className="font-bold text-[var(--color-text)]">
                                     Leyendo la factura… {segundos > 0 && <span className="tabular-nums">{reloj(segundos)}</span>}
                                 </p>
-                                <p className="text-sm text-[var(--color-text)]">{queHace(segundos)}</p>
+                                <p className="text-sm text-[var(--color-text)]">{queHace(segundos, 'leer', etapa)}</p>
                                 <p className="text-sm text-[var(--color-text-muted)]">
-                                    Puede tardar uno o dos minutos: la IA revisa cada número. No cierres esta ventana.
+                                    Puede tardar de uno a cuatro minutos: la IA revisa cada número y, si algo no cuadra, lo vuelve a mirar. No cierres esta ventana.
                                 </p>
                             </div>
                         </div>
@@ -282,6 +293,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                 <Afuera renglones={sinEmparejar} plata={plata} />
                             )}
                             <CuadreFactura cuadre={resultado?.cuadre} plata={plata} />
+                            <CostoAprendido info={resultado?.costoAprendido} plata={plata} />
                         </div>
                     )}
 
@@ -307,6 +319,8 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             <ModeloDeLaFactura resultado={resultado} onClose={onClose} />
 
                             <CuadreFactura cuadre={resultado.cuadre} plata={plata} />
+
+                            <CostoAprendido info={resultado.costoAprendido} plata={plata} />
 
                             {resultado.yaCargada && (
                                 <div className="flex gap-3 p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30">
@@ -433,6 +447,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                                                 )}
                                                             </p>
                                                         )}
+                                                        <ImpuestosDelItem item={i} plata={plata} />
                                                     </td>
                                                     <td className="p-3 text-center font-bold">{i.cantidad}</td>
                                                     <td className="p-3 text-right">{plata(i.costo)}</td>
@@ -464,6 +479,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                             ? ` El costo cargado no incluye el flete (${plata(resultado.cuadre.fletes)}).`
                                             : ` Faltan ${plata(resultado.factura.diferencia)} por lo que quedó afuera.`)
                                         : ' Cuadra con lo cargado.'}
+                                    {resultado.impuestosEnCosto > 0 && ` Al costo se suman ${plata(resultado.impuestosEnCosto)} de impuestos que no se recuperan.`}
                                 </p>
                             )}
                         </div>
@@ -587,6 +603,7 @@ const ModeloDeLaFactura = ({ resultado, onClose }) => {
                         Leída con el modelo «{m.nombre}» de {m.proveedor}
                         {m.costosPorModelo > 0 && m.costo?.length > 1 && ` · costo = ${m.costo.map((p) => PARTE[p]).join(' + ')}`}
                         {m.ivaEnCero > 0 && ` · IVA en 0 en ${m.ivaEnCero === 1 ? 'un renglón' : `${m.ivaEnCero} renglones`}: la factura es exenta`}
+                        {m.conAprendizaje && ' · costo con lo aprendido con Luna'}
                     </span>
                 </p>
             )}

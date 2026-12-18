@@ -269,6 +269,31 @@ const Purchases = () => {
     // cuadro que hay que cerrar a mano: es mercadería pagada que el sistema no
     // contó, y antes eso pasaba sin un solo aviso.
     const [avisoSinAplicar, setAvisoSinAplicar] = useState(null);
+    // Facturas Fase 3b: una compra con costos en duda no se guarda sin que
+    // alguien diga que los revisó con la factura en la mano.
+    const conDuda = invoiceItems.filter(i => i.dudaCosto);
+    const [dudasRevisadas, setDudasRevisadas] = useState(false);
+    // Sin dudas en pantalla, la marca se borra: no vale para la compra siguiente.
+    useEffect(() => { if (!conDuda.length) setDudasRevisadas(false); }, [conDuda.length]);
+    const avisoDudas = conDuda.length > 0 ? (
+        <div className="mb-4 px-3 py-3 rounded-lg bg-amber-500/10 border border-amber-500/40 text-xs space-y-2">
+            <p className="font-bold text-amber-400">
+                {conDuda.length === 1 ? 'Un producto tiene el costo en duda' : `${conDuda.length} productos tienen el costo en duda`}
+            </p>
+            {conDuda.map((i, n) => (
+                <p key={n} className="text-[var(--color-text)] break-words">· <strong>{i.name}</strong>: {i.dudaCosto}</p>
+            ))}
+            <label className="flex items-start gap-2 text-[var(--color-text)] cursor-pointer">
+                <input
+                    type="checkbox"
+                    checked={dudasRevisadas}
+                    onChange={(e) => setDudasRevisadas(e.target.checked)}
+                    className="mt-0.5 w-5 h-5 shrink-0"
+                />
+                <span>Revisé estos costos con la factura en la mano (o los corregí con «Editar»)</span>
+            </label>
+        </div>
+    ) : null;
     useEffect(() => {
         let raw;
         try { raw = sessionStorage.getItem('compraDesdePedido'); } catch { return; }
@@ -317,6 +342,9 @@ const Purchases = () => {
                     expiryDate: null,
                     batchNumber: null,
                     codigoProveedor: i.codigoProveedor || null,
+                    // Facturas Fase 3b: el costo de ese renglón quedó con duda al
+                    // leer la factura. Editar el producto la saca.
+                    ...(i.dudaCosto ? { dudaCosto: String(i.dudaCosto) } : {}),
                 };
             }));
             if (falloPrecios) {
@@ -608,6 +636,10 @@ const Purchases = () => {
             alert('Agrega productos a la compra.');
             return;
         }
+        if (conDuda.length && !dudasRevisadas) {
+            toast('Hay costos en duda: revísalos con la factura y marca que los revisaste antes de guardar.', 'error');
+            return;
+        }
 
         const supplier = suppliers.find(s => s.id === parseInt(invoiceData.supplierId));
 
@@ -880,6 +912,7 @@ const Purchases = () => {
                     <h1 className="text-xl font-bold text-[var(--color-text)]">Compras</h1>
                 </div>
                 {avisoRecuperada}
+                {avisoDudas}
 
                 {/* Mobile Product Entry */}
                 <div className="glass-card">
@@ -1147,6 +1180,7 @@ const Purchases = () => {
                                         <div key={index} className="px-3 py-3 flex gap-3">
                                             <div className="min-w-0 flex-1">
                                                 <p className="text-sm font-medium text-[var(--color-text)] leading-snug break-words">{item.name}</p>
+                                                {item.dudaCosto && <p className="text-[11px] text-amber-400">Costo en duda</p>}
                                                 <p className="text-[11px] text-[var(--color-text-muted)] mt-0.5 break-all">
                                                     {(item.codigoProveedor || contextoPrecios[String(item.id)]?.codigos)
                                                         ? <><span className="text-[var(--color-text)] font-mono">{item.codigoProveedor || contextoPrecios[String(item.id)].codigos}</span> · </>
@@ -1449,6 +1483,7 @@ const Purchases = () => {
                             Detalles de la Compra
                         </h2>
                         {avisoRecuperada}
+                        {avisoDudas}
                         {desdePedido && (
                             <div className="mb-4 px-3 py-2 rounded-lg bg-[var(--color-primary)]/10 border border-[var(--color-primary)]/40 text-xs text-[var(--color-primary)] flex items-center gap-2">
                                 <PackagePlus size={14} />
@@ -1646,6 +1681,7 @@ const Purchases = () => {
                                                 <td className="px-4 py-3 text-[var(--color-text-muted)] text-sm">{item.sku}</td>
                                                 <td className="px-4 py-3 text-[var(--color-text)] font-medium">
                                                     {item.name}
+                                                    {item.dudaCosto && <p className="text-xs text-amber-400 font-normal">Costo en duda</p>}
                                                     <div className="mt-1">
                                                         <BotonPreciosRenglon
                                                             item={item}
