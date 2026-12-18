@@ -10,6 +10,7 @@ import { prepararSalida, revisarSaldo, consultasDeSalida, borrarSalidasLigadas, 
 import { identificarProveedor, recordarAlias, rutsDe, proveedoresConRut, revisarRutsProveedor } from './proveedorFactura.js';
 import { tienePermiso } from './aiGuards.js';
 import { resolverModelo, bultoSegunModelo } from './modelosFactura.js';
+import { costoDelRenglon, unidadesDelEmpaque, corregirCantidades } from '../../src/lib/cuadreFactura.js';
 
 const nowIso = () => new Date().toISOString();
 const textoFactura = (numero, proveedor, que = 'Pago factura') => `${que} #${String(numero || '').trim() || 'S/N'}${proveedor ? ` · ${proveedor}` : ''}`;
@@ -1157,6 +1158,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     // Facturas Fase 2 (migración 0050): los modelos que la IA tuvo a la vista y
     // la clave del que dijo usar. Sin modelos, todo es como antes.
     modelos = [], modeloElegido = null,
+    // Fase 2b, «Probar el modelo»: se lee la factura entera con un modelo que
+    // todavía no se guardó, y se muestra cómo quedaría. No crea el pedido ni
+    // toca fichas ni memoria. El proveedor es el del modelo que se prueba.
+    simular = false, supplierIdForzado = null,
 }) {
     if (!Array.isArray(lineas) || lineas.length === 0) {
         return { success: false, error: 'La factura no trae renglones' };
@@ -1166,7 +1171,17 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     // identificarProveedor). Si no se sabe, el pedido se crea igual sin
     // vincularlo, porque perder la factura entera por eso sería peor; la
     // pantalla pregunta de quién es y lo vincula después.
-    const quien = await identificarProveedor(turso, companyId, { rut, nombre: proveedor });
+    let quien = null;
+    if (supplierIdForzado) {
+        const s = (await turso.execute({
+            sql: 'SELECT id, name FROM suppliers WHERE id = ? AND company_id = ?',
+            args: [Number(supplierIdForzado), companyId],
+        })).rows[0];
+        if (!s) return { success: false, error: 'Ese proveedor no es de esta empresa' };
+        quien = { id: Number(s.id), name: s.name, por: 'elegido', rut: null, sugerido: null, conRut: false };
+    } else {
+        quien = await identificarProveedor(turso, companyId, { rut, nombre: proveedor });
+    }
     const supplierId = quien.id || null;
     const supplierName = quien.name || proveedor || 'Sin proveedor';
     // El modelo solo vale si es del proveedor que se reconoció acá: la IA no
@@ -1174,6 +1189,8 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     const { modelo, descartado: modeloDescartado } = resolverModelo(modelos, modeloElegido, supplierId);
     const exenta = modelo?.taxMode === 'exenta';
     let ivaEnCero = 0;
+    // Renglones cuyo costo armó el sistema con las columnas del modelo (Fase 2b).
+    let costosPorModelo = 0;
     // Vinieron en cajas según el modelo, pero el producto no tiene guardado cuántas trae.
     const cajasSinDato = [];
     // Lo viejo sin proveedor se pasa a este solo cuando el RUT lo confirma: un
@@ -1182,7 +1199,12 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
 
     const items = [];
     const sinEmparejar = [];
-    const corregidas = [];
+    // Fase 2b: con los números impresos de cada renglón (precio, descuento,
+    // neto), la cantidad se revisa antes de todo: precio × cantidad −
+    // descuento tiene que dar el neto. Sin esos números no cambia nada.
+    const revisadas = corregirCantidades(lineas);
+    const corregidas = [...revisadas.corregidas];
+    lineas = revisadas.lineas;
     // Renglones que vinieron por caja: convertidos (porCaja) o a confirmar (sugerencias).
     const porCaja = [];
     const sugerencias = [];
@@ -1191,7 +1213,14 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         // el mismo orden que el papel, y un renglón que se engancha a mano después
         // vuelve a su lugar en vez de irse al final (ver supplierOrderAddItems).
         const renglon = k + 1;
-        const costo = Number(l.costo) || 0;
+        let costo = Number(l.costo) || 0;
+        // Fase 2b: con un modelo que dice de qué columnas sale el costo (en Coca
+        // Cola, neto + flete), el costo lo arma el sistema con los números
+        // impresos; la IA solo los copió. Y si la cantidad viene como
+        // cajas/sueltas («1/3»), las sueltas se suman al pasar a unidades.
+        const totalModelo = modelo?.costParts?.length ? costoDelRenglon(l, modelo.costParts) : null;
+        const sueltas = modelo?.quantityFormat === 'cajas_sueltas' ? Math.max(0, Number(l.sueltas) || 0) : 0;
+        const soloSueltas = sueltas > 0 && !(Number(l.cantidad) > 0);
         // La cantidad se verifica contra el TOTAL impreso del renglón, que es el
         // único dato que no depende de interpretar columnas.
         //
@@ -1206,7 +1235,15 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         // Con el total impreso la duda se resuelve sola: la cantidad correcta es
         // la que, multiplicada por el costo, da ese total.
         let cantidad = Number(l.cantidad) || 0;
-        const totalImpreso = Number(l.totalLinea) || 0;
+        let totalImpreso = Number(l.totalLinea) || 0;
+        if (totalModelo != null) {
+            costosPorModelo++;
+            // La cantidad ya viene revisada con el precio impreso (ver
+            // corregirCantidades, al principio).
+            if (soloSueltas) cantidad = sueltas;    // «0/3»: ya son unidades
+            costo = cantidad > 0 ? totalModelo / cantidad : 0;
+            totalImpreso = 0;                        // el costo sale del total: no hay nada que revisar abajo
+        }
         if (totalImpreso > 0 && costo > 0) {
             const calculado = cantidad * costo;
             // 2% de tolerancia: los redondeos del papel (centavos por kilo) no
@@ -1251,17 +1288,36 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         // La factura cuenta bultos y el local vende paquetes. Ver detectarBulto.
         let cantidadFinal = cantidad;
         let costoFinal = costo;
+        let unidadesPorCaja = null;
         // El modelo de la factura, si dice en qué viene la cantidad, es una
         // pista más (ver bultoSegunModelo).
-        const bulto = bultoSegunModelo(detectarBulto({
+        const bulto = sueltas > 0 ? null : bultoSegunModelo(detectarBulto({
             costoLinea: costo,
             costoCatalogo: p.cost,
             unitsPerBox: p.units_per_box,
             empaque: l.empaque || l.descripcion,
-        }), p, costo, modelo?.quantityUnit, l.empaque);
-        if (bulto?.sinDato) {
+        }), p, costo, modelo?.quantityUnit, l.empaque, l.descripcion);
+        if (sueltas > 0 && !soloSueltas) {
+            // «1/3»: una caja y tres sueltas. Todo pasa a unidades con la caja
+            // guardada del producto, o con la que dice el renglón («X06»).
+            const n = Number(p.units_per_box) >= 2 ? Number(p.units_per_box)
+                : (unidadesDelEmpaque(l.empaque) || unidadesDelEmpaque(l.descripcion));
+            if (n) {
+                const totalRenglon = totalModelo ?? costo * cantidad;
+                unidadesPorCaja = n;
+                cantidadFinal = Math.round((cantidad * n + sueltas) * 1000) / 1000;
+                costoFinal = Math.round((totalRenglon / cantidadFinal) * 100) / 100;
+                porCaja.push({
+                    descripcion: l.descripcion, producto: p.name,
+                    unidades: n, sueltas, cantidad: cantidadFinal, costo: costoFinal, porModelo: true,
+                });
+            } else {
+                cajasSinDato.push({ productId: p.id, producto: p.name, descripcion: l.descripcion, sueltas });
+            }
+        } else if (bulto?.sinDato) {
             cajasSinDato.push({ productId: p.id, producto: p.name, descripcion: l.descripcion });
         } else if (bulto?.seguro) {
+            unidadesPorCaja = bulto.unidades;
             cantidadFinal = Math.round(cantidad * bulto.unidades * 1000) / 1000;
             costoFinal = Math.round((costo / bulto.unidades) * 100) / 100;
             porCaja.push({
@@ -1271,8 +1327,8 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             });
             // Se guarda en la ficha para que la próxima factura entre sola. No
             // cuando lo decidió el modelo: la caja guardada a mano no se pisa
-            // con una deducción.
-            if (!bulto.porModelo && Number(p.units_per_box) !== bulto.unidades) {
+            // con una deducción. Ni cuando solo se está probando un modelo.
+            if (!simular && !bulto.porModelo && Number(p.units_per_box) !== bulto.unidades) {
                 try {
                     await turso.execute({
                         sql: 'UPDATE products SET units_per_box = ? WHERE id = ? AND company_id = ?',
@@ -1301,6 +1357,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             name: p.name,
             sku: p.sku || '',
             renglon,
+            // Lo que decía la factura antes de pasar a unidades (para «Probar el
+            // modelo» y el resumen): cajas y cuántas trae cada una.
+            cajas: soloSueltas ? 0 : cantidad,
+            unidadesPorCaja,
             cost: costo2,
             costWithTax: costoConIva,
             quantity: cantidad2,
@@ -1342,10 +1402,34 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     const modeloFactura = modelo ? {
         id: modelo.id, nombre: modelo.name, proveedor: modelo.supplierName || supplierName,
         cantidadEn: modelo.quantityUnit, iva: modelo.taxMode, ivaEnCero,
+        // Fase 2b: de qué columnas salió el costo y en cuántos renglones.
+        costo: modelo.costParts || [], costosPorModelo,
+        formatoCantidad: modelo.quantityFormat || 'numero',
     } : null;
 
     if (items.length === 0) {
-        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura };
+        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura, modeloFactura };
+    }
+
+    const resumenItems = items.map(i => ({
+        renglon: i.renglon, producto: i.name, desdeFactura: i.desdeFactura,
+        cantidad: i.quantity, costo: i.cost, comoSeEmparejo: i.comoSeEmparejo,
+        cajas: i.cajas, unidadesPorCaja: i.unidadesPorCaja,
+    }));
+    const total = items.reduce((s, i) => s + i.total, 0);
+    // El neto se calcula aparte solo para poder compararlo contra el neto
+    // impreso en la factura: es el control de si entró todo o quedó algo afuera.
+    const totalNeto = items.reduce((s, i) => s + i.cost * i.quantity, 0);
+
+    // «Probar el modelo»: cómo quedaría, sin crear nada.
+    if (simular) {
+        return {
+            success: true, simulado: true, pedidoId: null,
+            proveedor: supplierName, supplierId: supplierId || null, proveedorFactura,
+            numeroFactura: numeroFactura ? String(numeroFactura).trim() : null,
+            emparejados: items.length, total, totalNeto, items: resumenItems,
+            corregidas, porCaja, sugerencias, sinEmparejar, modeloFactura, modeloDescartado, cajasSinDato,
+        };
     }
 
     for (const aliasId of adoptar) {
@@ -1357,10 +1441,6 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         } catch { /* que no se caiga la carga de la factura por esto */ }
     }
 
-    const total = items.reduce((s, i) => s + i.total, 0);
-    // El neto se calcula aparte solo para poder compararlo contra el neto
-    // impreso en la factura: es el control de si entró todo o quedó algo afuera.
-    const totalNeto = items.reduce((s, i) => s + i.cost * i.quantity, 0);
     // El número de factura queda guardado para poder detectar la misma foto
     // cargada dos veces, y para volver del pedido al papel cuando algo no cuadra.
     const folio = numeroFactura ? String(numeroFactura).trim() : null;
@@ -1386,10 +1466,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         emparejados: items.length,
         total,
         totalNeto,
-        items: items.map(i => ({
-            renglon: i.renglon, producto: i.name, desdeFactura: i.desdeFactura,
-            cantidad: i.quantity, costo: i.cost, comoSeEmparejo: i.comoSeEmparejo,
-        })),
+        items: resumenItems,
         // Renglones donde la cantidad leída no daba el total impreso y se usó la
         // que sí lo da. Se devuelven para poder mostrarlos: es un renglón que
         // conviene mirar en el papel.

@@ -17,13 +17,25 @@
 // o por nombre): la IA no puede usar el de otro proveedor.
 //
 // Funciona sin la migración: sin la tabla no hay modelos y todo es como antes.
+//
+// Fase 2b (migración 0051), Kevin 17-dic-2026: en la factura de Coca Cola el
+// costo real es Neto Total + Flete Total, y el lector lo cargaba sin el flete.
+// El modelo ahora dice además:
+//   · cost_parts      → qué columnas del renglón forman el costo (neto, flete,
+//                       adicional). La IA las copia y la suma la hace el sistema;
+//   · quantity_format → si la cantidad viene como cajas/sueltas («1/0», «2/3»);
+//   · knowledge       → lo que la IA investigó del proveedor y sus facturas
+//                       (con búsqueda en internet) y la persona revisó.
 
 import { tienePermiso } from './aiGuards.js';
+import { CAMPOS_RENGLON, ESQUEMA_TOTALES } from './esquemaColumnas.js';
 import { rutsDe, formatoRut, rutsPropios, proveedoresConRut } from './proveedorFactura.js';
+import { partesValidas, unidadesDelEmpaque, FORMATOS_CANTIDAD, PARTES_COSTO } from '../../src/lib/cuadreFactura.js';
 
 export const CANTIDAD_EN = ['renglon', 'cajas', 'unidades'];
 export const IVA_MODOS = ['renglon', 'exenta'];
 export const TOPE_POR_PROVEEDOR = 6;
+const TOPE_CONOCIMIENTO = 4000;
 // Lo que entra en las instrucciones de cada lectura. Cada modelo son unos 600
 // tokens como mucho: 30 dan para todos los proveedores de un local sin que la
 // lectura se encarezca de forma que se note.
@@ -45,20 +57,41 @@ const numero = (v) => {
     const n = Number(v);
     return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
 };
+/** Un número impreso que puede no estar: null si la columna no existe. */
+const numeroONulo = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
+};
+const COLUMNAS_IMPRESAS = ['sueltas', 'precioLista', 'descuentoPct', 'neto', 'flete', 'ivaMonto', 'adicional'];
 /** Para comparar nombres de modelo: «Zona Franca» = «zona franca». */
 const claveNombre = (s) => linea(s, 60).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
 
-/** Los renglones de ejemplo, tal como se guardan. */
-export function limpiarEjemplo(filas) {
-    if (!Array.isArray(filas)) return [];
-    return filas.slice(0, TOPE_EJEMPLO).map((f) => ({
+/**
+ * Un renglón leído, tal como se guarda de ejemplo. Los números impresos de la
+ * Fase 2b (neto, flete…) van solo si el renglón los trae: los ejemplos de la
+ * 0050 no los tienen y siguen valiendo.
+ */
+export function limpiarRenglon(f) {
+    const r = {
         codigo: linea(f?.codigo, 40) || null,
         descripcion: linea(f?.descripcion, 120),
         cantidad: numero(f?.cantidad),
         costo: numero(f?.costo),
         totalLinea: numero(f?.totalLinea),
         empaque: linea(f?.empaque, 30),
-    })).filter((f) => f.descripcion);
+    };
+    for (const c of COLUMNAS_IMPRESAS) {
+        const v = numeroONulo(f?.[c]);
+        if (v !== null) r[c] = v;
+    }
+    return r;
+}
+
+/** Los renglones de ejemplo, tal como se guardan. */
+export function limpiarEjemplo(filas) {
+    if (!Array.isArray(filas)) return [];
+    return filas.slice(0, TOPE_EJEMPLO).map(limpiarRenglon).filter((f) => f.descripcion);
 }
 
 /** Lo que manda la pantalla, listo para guardar. */
@@ -74,12 +107,17 @@ export function limpiarModelo(m = {}) {
         notes: lineas(m.notes, 800),
         example: limpiarEjemplo(m.example),
         active: m.active === undefined ? true : Boolean(m.active),
+        costParts: partesValidas(m.costParts),
+        quantityFormat: FORMATOS_CANTIDAD.includes(m.quantityFormat) ? m.quantityFormat : 'numero',
+        knowledge: lineas(m.knowledge, TOPE_CONOCIMIENTO),
     };
 }
 
 function desdeFila(f) {
     let example = [];
     try { example = limpiarEjemplo(JSON.parse(f.example || '[]')); } catch { /* ejemplo roto: sin ejemplo */ }
+    let costParts = [];
+    try { costParts = partesValidas(JSON.parse(f.cost_parts || '[]')); } catch { /* sin partes: el costo como lo lee la IA */ }
     return {
         id: Number(f.id),
         supplierId: Number(f.supplier_id),
@@ -93,6 +131,9 @@ function desdeFila(f) {
         notes: f.notes || '',
         example,
         active: Number(f.active) === 1,
+        costParts,
+        quantityFormat: FORMATOS_CANTIDAD.includes(f.quantity_format) ? f.quantity_format : 'numero',
+        knowledge: f.knowledge || '',
         ...(f.sample_image !== undefined ? { sampleImage: f.sample_image || null } : {}),
         ...(f.supplier_name !== undefined ? { supplierName: f.supplier_name, supplierRuts: rutsDe(f.supplier_rut).validos } : {}),
         updatedAt: f.updated_at || null,
@@ -112,7 +153,7 @@ async function proveedorDeLaEmpresa(turso, companyId, supplierId) {
 }
 
 const SIN_PERMISO = 'Tu usuario no puede editar proveedores. Pídeselo al dueño.';
-const FALTA_MIGRACION = 'Falta actualizar la base para guardar modelos de factura (migración 0050).';
+const FALTA_MIGRACION = 'Falta actualizar la base para guardar modelos de factura (migraciones 0050 y 0051).';
 
 // ── Acciones (facturaModelo.<clave>) ─────────────────────────────────────────
 
@@ -165,7 +206,8 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
         }
 
         const campos = [m.name, m.howToRecognize || null, m.quantityUnit, m.taxMode, m.pricesIncludeTax ? 1 : 0,
-            m.columns || null, m.skip || null, m.notes || null, JSON.stringify(m.example), m.active ? 1 : 0];
+            m.columns || null, m.skip || null, m.notes || null, JSON.stringify(m.example), m.active ? 1 : 0,
+            m.costParts.length ? JSON.stringify(m.costParts) : null, m.quantityFormat, m.knowledge || null];
         const t = ahora();
         let fila;
         if (id) {
@@ -173,6 +215,7 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
                 sql: `UPDATE supplier_invoice_models SET
                         name = ?, how_to_recognize = ?, quantity_unit = ?, tax_mode = ?, prices_include_tax = ?,
                         columns_text = ?, skip_text = ?, notes = ?, example = ?, active = ?,
+                        cost_parts = ?, quantity_format = ?, knowledge = ?,
                         ${miniatura !== undefined ? 'sample_image = ?,' : ''} updated_at = ?
                       WHERE id = ? AND company_id = ? RETURNING *`,
                 args: [...campos, ...(miniatura !== undefined ? [miniatura] : []), t, id, companyId],
@@ -181,8 +224,9 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
             fila = (await turso.execute({
                 sql: `INSERT INTO supplier_invoice_models (
                         company_id, supplier_id, name, how_to_recognize, quantity_unit, tax_mode, prices_include_tax,
-                        columns_text, skip_text, notes, example, active, sample_image, created_by, created_at, updated_at
-                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+                        columns_text, skip_text, notes, example, active, cost_parts, quantity_format, knowledge,
+                        sample_image, created_by, created_at, updated_at
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
                 args: [companyId, prov.id, ...campos, miniatura ?? null, session?.uid ?? null, t, t],
             })).rows[0];
         }
@@ -231,19 +275,26 @@ export const modelosFacturaActions = { list, save, delete: remove };
 
 /** Los modelos activos de la empresa, con el nombre y los RUT de su proveedor. Sin miniatura. */
 export async function modelosParaLeer(turso, companyId) {
+    // Con las columnas de la 0051 y, si la base todavía no las tiene, sin ellas:
+    // los modelos de la 0050 se siguen usando igual.
+    const consulta = (extra) => turso.execute({
+        sql: `SELECT m.id, m.supplier_id, m.name, m.how_to_recognize, m.quantity_unit, m.tax_mode,
+                     m.prices_include_tax, m.columns_text, m.skip_text, m.notes, m.example, m.active,
+                     ${extra} m.updated_at, s.name AS supplier_name, s.rut AS supplier_rut
+              FROM supplier_invoice_models m
+              JOIN suppliers s ON s.id = m.supplier_id AND s.company_id = m.company_id
+              WHERE m.company_id = ? AND m.active = 1
+              ORDER BY m.supplier_id, m.id
+              LIMIT ${TOPE_EN_LECTURA}`,
+        args: [companyId],
+    });
     try {
-        const r = await turso.execute({
-            sql: `SELECT m.id, m.supplier_id, m.name, m.how_to_recognize, m.quantity_unit, m.tax_mode,
-                         m.prices_include_tax, m.columns_text, m.skip_text, m.notes, m.example, m.active,
-                         m.updated_at, s.name AS supplier_name, s.rut AS supplier_rut
-                  FROM supplier_invoice_models m
-                  JOIN suppliers s ON s.id = m.supplier_id AND s.company_id = m.company_id
-                  WHERE m.company_id = ? AND m.active = 1
-                  ORDER BY m.supplier_id, m.id
-                  LIMIT ${TOPE_EN_LECTURA}`,
-            args: [companyId],
-        });
-        return r.rows.map(desdeFila);
+        return (await consulta('m.cost_parts, m.quantity_format, m.knowledge,')).rows.map(desdeFila);
+    } catch (e) {
+        if (!sinTabla(e)) throw e;
+    }
+    try {
+        return (await consulta('')).rows.map(desdeFila);
     } catch (e) {
         if (sinTabla(e)) return [];
         throw e;
@@ -254,8 +305,33 @@ export const claveModelo = (m) => `M${m.id}`;
 
 const num = (n) => (Number.isInteger(n) ? String(n) : String(n).replace('.', ','));
 
-/** El texto que se suma a las instrucciones de la lectura. Vacío sin modelos. */
-export function bloqueDeModelos(modelos) {
+const NOMBRE_PARTE = { neto: 'el neto del renglón', flete: 'el flete del renglón', adicional: 'el impuesto adicional (ILA) del renglón' };
+
+/** Un renglón de ejemplo en una línea, con los números impresos que tenga. */
+function renglonDeEjemplo(e, columnas) {
+    const p = [`código ${e.codigo || '—'}`, `"${e.descripcion}"`, `cantidad ${num(e.cantidad)}`];
+    if (columnas) {
+        if (e.sueltas != null) p.push(`sueltas ${num(e.sueltas)}`);
+        if (e.precioLista != null) p.push(`precio ${num(e.precioLista)}`);
+        if (e.descuentoPct != null) p.push(`descuento ${num(e.descuentoPct)} %`);
+        if (e.neto != null) p.push(`neto ${num(e.neto)}`);
+        if (e.flete != null) p.push(`flete ${num(e.flete)}`);
+        if (e.ivaMonto != null) p.push(`IVA ${num(e.ivaMonto)}`);
+        if (e.adicional != null) p.push(`adicional ${num(e.adicional)}`);
+    }
+    if (!columnas || e.neto == null) p.push(`costo ${num(e.costo)}`, `total ${num(e.totalLinea)}`);
+    if (e.empaque) p.push(`empaque "${e.empaque}"`);
+    return p.join(' | ');
+}
+
+/**
+ * El texto que se suma a las instrucciones de la lectura. Vacío sin modelos.
+ *
+ * `columnas`: la lectura de la Fase 2b, donde la IA copia cada número impreso y
+ * el costo lo suma el sistema. Sin ella (la lectura de las versiones viejas de
+ * la app), la regla del costo se le explica para que la cuenta la haga ella.
+ */
+export function bloqueDeModelos(modelos, { columnas = false } = {}) {
     if (!modelos?.length) return '';
     const porProveedor = new Map();
     for (const m of modelos) {
@@ -282,20 +358,33 @@ export function bloqueDeModelos(modelos) {
             }
             if (m.quantityUnit === 'cajas') t.push('    La cantidad viene en CAJAS (bultos), no en unidades. Transcribila tal cual: el sistema la pasa a unidades.');
             if (m.quantityUnit === 'unidades') t.push('    La cantidad viene en UNIDADES sueltas.');
+            if (m.quantityFormat === 'cajas_sueltas') {
+                t.push(columnas
+                    ? '    La cantidad viene como CAJAS/SUELTAS: "2/3" son 2 cajas y 3 unidades sueltas → `cantidad: 2`, `sueltas: 3`; "1/0" → `cantidad: 1`, `sueltas: 0`.'
+                    : '    La cantidad viene como CAJAS/SUELTAS ("1/0" = 1 caja y 0 sueltas): en `cantidad` van las cajas.');
+            }
             if (m.taxMode === 'exenta') t.push('    No lleva IVA: es exenta. `iva: 0` en todos los renglones.');
             t.push(m.pricesIncludeTax
                 ? '    Los precios impresos vienen CON IVA: devolvé el neto (precio ÷ 1,19).'
                 : '    Los precios impresos son netos, sin IVA.');
+            if (m.costParts?.length) {
+                const suma = m.costParts.map((p) => NOMBRE_PARTE[p]).join(' + ');
+                t.push(columnas
+                    ? `    El costo real de cada renglón es ${suma}. Copiá cada uno en su campo (${m.costParts.map((p) => `\`${p}\``).join(', ')}) tal cual está impreso: la suma la hace el sistema.`
+                    : `    El costo real de cada renglón es ${suma}: en \`totalLinea\` devolvé esa suma y en \`costo\` esa suma dividida por la cantidad.`);
+            }
             if (m.skip) t.push(`    No son productos, no los incluyas: ${m.skip}`);
             if (m.notes) {
                 t.push('    Notas:');
                 for (const n of m.notes.split('\n')) t.push(`      ${n}`);
             }
+            if (m.knowledge) {
+                t.push('    Lo que se sabe de estas facturas (investigado y revisado por el comercio):');
+                for (const n of m.knowledge.split('\n')) t.push(`      ${n}`);
+            }
             if (m.example.length) {
                 t.push('    Así se leyeron renglones de una factura de este modelo:');
-                for (const e of m.example) {
-                    t.push(`      · código ${e.codigo || '—'} | "${e.descripcion}" | cantidad ${num(e.cantidad)} | costo ${num(e.costo)} | total ${num(e.totalLinea)}${e.empaque ? ` | empaque "${e.empaque}"` : ''}`);
-                }
+                for (const e of m.example) t.push(`      · ${renglonDeEjemplo(e, columnas)}`);
             }
         }
     }
@@ -361,14 +450,16 @@ export function resolverModelo(modelos, clave, supplierId) {
  *   2. la caja guardada del producto, si da un costo por unidad creíble (entre
  *      la mitad y el doble del guardado). Va antes que el costo: los precios
  *      suben seguido y las cajas casi nunca cambian;
- *   3. el factor exacto contra el costo guardado, o el armado que trae el
+ *   3. el pack escrito en el renglón de forma explícita («X06» = 6), si da un
+ *      costo por unidad creíble (Fase 2b: en Coca Cola viene en cada renglón);
+ *   4. el factor exacto contra el costo guardado, o el armado que trae el
  *      renglón («X6»).
  * El número sacado solo del nombre del producto queda como sugerencia: «Fanta
  * 1.5L» no es una caja de 2. Si el costo es el de una unidad, no es una caja
  * aunque el modelo lo diga. Y sin nada con qué saber cuántas trae, vuelve
  * `sinDato` para avisarlo.
  */
-export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empaqueLeido = '') {
+export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empaqueLeido = '', descripcion = '') {
     if (quantityUnit === 'unidades') return null;
     if (quantityUnit !== 'cajas') return bulto;
     if (bulto?.seguro) return { ...bulto, porModelo: false };
@@ -378,6 +469,8 @@ export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empa
     const conModelo = (u) => ({ unidades: u, seguro: true, porModelo: true });
     const guardado = Number(producto?.units_per_box) || 0;
     if (guardado >= 2 && creible(guardado)) return conModelo(guardado);
+    const marcado = unidadesDelEmpaque(empaqueLeido) || unidadesDelEmpaque(descripcion);
+    if (marcado && (!(guardado >= 2) || marcado === guardado) && creible(marcado)) return conModelo(marcado);
     // Con costo guardado, la sugerencia de detectarBulto es el factor exacto.
     if (bulto?.unidades >= 2 && (base > 0 || String(empaqueLeido || '').trim())) return conModelo(bulto.unidades);
     if (bulto) return bulto;
@@ -386,6 +479,21 @@ export function bultoSegunModelo(bulto, producto, costoLinea, quantityUnit, empa
 }
 
 // ── La factura de ejemplo ────────────────────────────────────────────────────
+
+const RENGLON_MUESTRA = {
+    type: 'object',
+    properties: {
+        codigo: { type: ['string', 'null'], description: 'Código del producto tal cual. null si no hay columna de código' },
+        descripcion: { type: 'string', description: 'La descripción tal cual' },
+        cantidad: { type: 'number', description: 'La cantidad impresa. Si viene como cajas/sueltas ("2/3"), las cajas' },
+        costo: { type: 'number', description: 'El neto del renglón dividido por la cantidad, sin IVA' },
+        totalLinea: { type: 'number', description: 'El neto impreso del renglón, sin IVA. 0 si no aparece' },
+        empaque: { type: 'string', description: 'El armado del bulto si el renglón lo dice ("X06", "12x5u"). "" si no' },
+        ...CAMPOS_RENGLON,
+    },
+    required: ['codigo', 'descripcion', 'cantidad', 'costo', 'totalLinea', 'empaque', ...Object.keys(CAMPOS_RENGLON)],
+    additionalProperties: false,
+};
 
 export const ESQUEMA_MUESTRA = {
     type: 'object',
@@ -409,52 +517,76 @@ export const ESQUEMA_MUESTRA = {
             },
         },
         cantidadEn: { type: 'string', enum: CANTIDAD_EN, description: 'En qué viene la cantidad' },
+        formatoCantidad: { type: 'string', enum: FORMATOS_CANTIDAD, description: '"cajas_sueltas" si la cantidad se escribe como cajas/sueltas ("1/0"); si no, "numero"' },
         ivaModo: { type: 'string', enum: IVA_MODOS, description: '"exenta" si el documento no lleva IVA' },
         preciosConIva: { type: 'boolean', description: 'true solo si los precios unitarios impresos ya incluyen IVA' },
+        costoSuma: {
+            type: 'array',
+            description: 'Las columnas del renglón que forman el costo real del producto para el inventario, sin IVA',
+            items: { type: 'string', enum: PARTES_COSTO },
+        },
         noCargar: { type: 'string', description: 'Renglones de la tabla que no son productos. "" si no hay' },
         notas: { type: 'string', description: 'Lo más importante para leer bien esta factura que no esté dicho en los otros campos' },
-        ejemplo: {
+        conocimiento: { type: 'string', description: 'Lo que aprendiste de este proveedor y sus facturas, una idea por línea' },
+        fuentes: {
             type: 'array',
-            description: 'Los primeros renglones de productos, como mucho 5',
+            description: 'Las páginas de internet que usaste',
             items: {
                 type: 'object',
-                properties: {
-                    codigo: { type: ['string', 'null'], description: 'Código del producto tal cual. null si no hay columna de código' },
-                    descripcion: { type: 'string', description: 'La descripción tal cual' },
-                    cantidad: { type: 'number', description: 'La cantidad que, multiplicada por el costo, da el total del renglón' },
-                    costo: { type: 'number', description: 'Costo unitario sin IVA' },
-                    totalLinea: { type: 'number', description: 'Total impreso del renglón, sin IVA. 0 si no aparece' },
-                    empaque: { type: 'string', description: 'El armado del bulto si el renglón lo dice ("12x5u"). "" si no' },
-                },
-                required: ['codigo', 'descripcion', 'cantidad', 'costo', 'totalLinea', 'empaque'],
+                properties: { titulo: { type: 'string' }, url: { type: 'string' } },
+                required: ['titulo', 'url'],
                 additionalProperties: false,
             },
         },
+        renglones: { type: 'array', description: 'TODOS los renglones de productos, en el orden impreso', items: RENGLON_MUESTRA },
+        totales: ESQUEMA_TOTALES,
     },
     required: ['proveedor', 'rutEmisor', 'tipoDocumento', 'nombreSugerido', 'comoReconocerla', 'columnas',
-        'cantidadEn', 'ivaModo', 'preciosConIva', 'noCargar', 'notas', 'ejemplo'],
+        'cantidadEn', 'formatoCantidad', 'ivaModo', 'preciosConIva', 'costoSuma', 'noCargar', 'notas',
+        'conocimiento', 'fuentes', 'renglones', 'totales'],
     additionalProperties: false,
 };
 
 export const INSTRUCCIONES_MUESTRA = [
-    'Esta es una factura de EJEMPLO de un proveedor de un comercio chileno. No se carga como compra: sirve para aprender cómo vienen las facturas de ese proveedor, y una persona va a revisar lo que digas.',
-    'Describí cómo está armada, con lo que se ve impreso. No inventes: si algo no se ve, dejalo vacío.',
+    'Esta es una factura de EJEMPLO de un proveedor de un comercio chileno. No se carga como compra: sirve para aprender cómo vienen las facturas de ese proveedor, para que después se lean sin errores. Una persona va a revisar lo que digas.',
+    'Tomate el tiempo que necesites: importa más que esté bien a que sea rápido. Con esto se calcula el costo de los productos del inventario.',
     '',
+    'INVESTIGÁ. Tenés búsqueda en internet: usala para entender esta factura como lo haría un contador chileno. Quién es el emisor y cómo arma sus facturas; qué significa cada columna (flete, descuento, depósito de envases…); qué impuestos lleva (IVA, impuesto adicional o ILA a las bebidas, según el SII) y si se recuperan como crédito fiscal; y cómo se calcula el costo real de cada producto para el inventario.',
+    'PRIVACIDAD: buscá solo sobre el EMISOR, el tipo de documento y las normas del SII. Nunca pongas en una búsqueda, ni en tu respuesta, los datos del CLIENTE de la factura (Señor(es), Cliente, Receptor): su nombre, RUT, dirección, nombre de fantasía ni código de cliente.',
+    '',
+    'Describí cómo está armada, con lo que se ve impreso. No inventes: si algo no se ve, dejalo vacío.',
     '`rutEmisor`: el RUT de QUIEN EMITE la factura, el proveedor. Está arriba, en el recuadro de "FACTURA ELECTRÓNICA N°" o junto a su razón social. NO es el del cliente (Señor(es), Cliente, Receptor). Con su dígito verificador; si no se lee entero, vacío.',
     '`tipoDocumento`: el título del documento tal cual ("FACTURA ELECTRÓNICA", "FACTURA NO AFECTA O EXENTA ELECTRÓNICA", "GUÍA DE DESPACHO").',
     '`nombreSugerido`: un nombre corto para este tipo de factura, de 1 a 3 palabras: "Con IVA", "Exenta", "Zona franca".',
     '`comoReconocerla`: lo impreso que distingue este tipo de documento de otros del mismo proveedor: el título, leyendas como "ZONA FRANCA" o "EXENTA", una columna propia. Una o dos frases.',
-    '`columnas`: las columnas de la tabla de productos, de izquierda a derecha, con el encabezado tal cual y qué trae cada una ("código del producto", "cantidad de cajas", "precio neto por caja", "impuesto adicional").',
+    '`columnas`: las columnas de la tabla de productos, de izquierda a derecha, con el encabezado tal cual y qué trae cada una ("código del producto", "cajas/unidades sueltas", "precio de lista por caja", "flete del renglón", "impuesto adicional").',
     '`cantidadEn`: "cajas" si la cantidad cuenta cajas, bultos, displays o packs; "unidades" si cuenta unidades sueltas; "renglon" si cambia según el renglón o no se puede saber.',
+    '`formatoCantidad`: "cajas_sueltas" si la cantidad se escribe como cajas/sueltas ("1/0" es 1 caja y 0 sueltas; "2/3", 2 cajas y 3 sueltas); si no, "numero".',
     '`ivaModo`: "exenta" si el documento no lleva IVA (exento, no afecto, zona franca); "renglon" si lleva IVA o cambia por renglón.',
     '`preciosConIva`: true solo si los precios unitarios impresos ya incluyen el IVA.',
+    '`costoSuma`: qué columnas del renglón forman el COSTO REAL del producto para el inventario, sin IVA. ["neto"] si el neto del renglón ya es todo; ["neto", "flete"] si cada renglón trae su flete aparte (el flete de la compra es parte del costo). Sumá "adicional" solo si ese impuesto no se recupera como crédito fiscal, y explicá por qué en `conocimiento`. El IVA nunca va: se recupera como crédito fiscal.',
     '`noCargar`: los renglones de la tabla que no son productos para vender: envases, garantías, fletes, descuentos. "" si no hay.',
-    '`notas`: lo más importante para leer bien esta factura que no esté dicho en los otros campos, en una a tres frases: dónde está el total de cada renglón, impuestos adicionales (ILA) en otra columna, cómo escribe los formatos.',
-    '`ejemplo`: los primeros 5 renglones de productos. Código y descripción tal cual, sin expandir abreviaturas; la cantidad que, multiplicada por el costo, da el total impreso del renglón; el costo unitario neto, sin IVA; el total impreso del renglón; y el armado del bulto si el renglón lo dice.',
+    '`notas`: lo más importante para leer bien esta factura que no esté dicho en los otros campos, en una a tres frases.',
+    '`conocimiento`: lo que aprendiste —mirando la factura e investigando— y sirve para leer bien todas las facturas de este tipo. Frases cortas, una por línea: qué es cada columna, cómo se calcula el costo, qué impuestos y cargos trae y si son costo, en qué viene la cantidad, cómo se escriben los números. Si un dato sale de internet, decilo. Nada de datos del cliente.',
+    '`fuentes`: las páginas de internet que usaste, con título y dirección. [] si no usaste ninguna.',
+    '`renglones`: TODOS los renglones de productos, en el orden impreso. Código y descripción tal cual, sin expandir abreviaturas; `cantidad` (si viene como "2/3", las cajas, y las sueltas en `sueltas`); `costo` = el neto del renglón ÷ la cantidad; `totalLinea` = el neto del renglón; el armado del bulto si el renglón lo dice ("X06", "12x5u"); y cada número impreso en su campo, tal cual: `precioLista`, `descuentoPct`, `neto`, `flete`, `ivaMonto`, `adicional` (null si la factura no tiene esa columna).',
+    '`totales`: los totales del pie, tal cual; null los que no aparecen.',
+    'Números chilenos: en los montos el punto separa los miles ("3.785" = 3785). En los porcentajes puede ser decimal ("26.64" = 26,64 %). Fijate en la columna.',
+    'Antes de responder, revisá: en cada renglón, precio × cantidad − descuento tiene que dar el neto, y la suma de los netos y de los fletes tiene que dar los totales del pie. Si algo no da, volvé a mirar la foto: casi siempre es un número mal leído.',
 ].join('\n');
+
+const CLAVES_TOTALES = ['lista', 'descuentos', 'fletes', 'neto', 'iva', 'adicional', 'total'];
 
 /** De la lectura de la factura de ejemplo, lo que la pantalla muestra para confirmar. */
 export function propuestaDesdeMuestra(leido) {
+    // Las fuentes que no estén ya citadas en el texto van al final, si hay lugar.
+    const texto = lineas(leido?.conocimiento, TOPE_CONOCIMIENTO);
+    const fuentes = (leido?.fuentes || [])
+        .filter((f) => f?.url && !texto.includes(linea(f.url, 300)))
+        .map((f) => [linea(f?.titulo, 120), linea(f?.url, 300)].filter(Boolean).join(' — '))
+        .filter(Boolean);
+    const conocimiento = [texto, ...(fuentes.length ? ['Fuentes:', ...fuentes.map((f) => `· ${f}`)] : [])]
+        .filter(Boolean).join('\n');
     return limpiarModelo({
         name: leido?.nombreSugerido,
         howToRecognize: leido?.comoReconocerla,
@@ -466,8 +598,22 @@ export function propuestaDesdeMuestra(leido) {
             .filter(Boolean).join('\n'),
         skip: leido?.noCargar,
         notes: leido?.notas,
-        example: leido?.ejemplo,
+        // De ejemplo quedan los primeros renglones (limpiarEjemplo corta).
+        example: leido?.renglones || leido?.ejemplo,
+        costParts: leido?.costoSuma,
+        quantityFormat: leido?.formatoCantidad,
+        knowledge: conocimiento,
     });
+}
+
+/** La factura de ejemplo entera —todos sus renglones y los totales—, para la cuenta de la pantalla. */
+export function muestraDesdeLectura(leido) {
+    const totales = {};
+    for (const k of CLAVES_TOTALES) totales[k] = numeroONulo(leido?.totales?.[k]);
+    return {
+        renglones: (leido?.renglones || []).slice(0, 80).map(limpiarRenglon).filter((r) => r.descripcion),
+        totales,
+    };
 }
 
 /**

@@ -351,6 +351,8 @@ console.log('5. La factura de ejemplo');
     check('una lectura vacía da una propuesta vacía y válida', json(propuestaDesdeMuestra(null)) === json({
         name: '', howToRecognize: '', quantityUnit: 'renglon', taxMode: 'renglon', pricesIncludeTax: false,
         columns: '', skip: '', notes: '', example: [], active: true,
+        // Fase 2b (0051)
+        costParts: [], quantityFormat: 'numero', knowledge: '',
     }), json(propuestaDesdeMuestra(null)));
 
     const db = await base();

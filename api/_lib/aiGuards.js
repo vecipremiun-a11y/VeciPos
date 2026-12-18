@@ -50,6 +50,9 @@ export const PRECIOS = {
     },
 };
 export const TRANSCRIPCION_USD_MIN = 0.003;   // gpt-4o-mini-transcribe
+// La búsqueda en internet de la IA (Facturas Fase 2b, al armar el modelo de un
+// proveedor) se cobra por búsqueda, aparte de los tokens: US$ 10 cada 1.000.
+export const BUSQUEDA_USD = 0.01;
 
 /**
  * Lo que costó, en dólares.
@@ -69,7 +72,7 @@ export function costoDe(uso = {}, modelo = 'gpt-5.6-luna', segundos = 0) {
     let usd = n(textoEntrada) * p.texto.entrada + n(textoCache) * p.texto.cache + n(textoSalida) * p.texto.salida;
     if (p.audio) usd += n(n(a.input) - n(a.cached)) * p.audio.entrada + n(a.cached) * p.audio.cache + n(a.output) * p.audio.salida;
     if (p.imagen) usd += n(n(im.input) - n(im.cached)) * p.imagen.entrada + n(im.cached) * p.imagen.cache;
-    return usd / 1e6 + (n(segundos) / 60) * TRANSCRIPCION_USD_MIN;
+    return usd / 1e6 + (n(segundos) / 60) * TRANSCRIPCION_USD_MIN + n(uso.busquedas) * BUSQUEDA_USD;
 }
 
 /**

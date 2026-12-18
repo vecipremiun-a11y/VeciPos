@@ -4,8 +4,9 @@ import { Link } from 'react-router-dom';
 import { X, Camera, AlertTriangle, CheckCircle2, Loader2, FileWarning, BadgeCheck, FileText } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { achicarImagen } from '../lib/dictado';
-import { fetchConLimite } from '../lib/conectividad';
+import { leerFacturaConIA, reloj, queHace } from '../lib/lecturaFactura';
 import { formatCurrency } from '../utils/formatCurrency';
+import CuadreFactura from './CuadreFactura';
 import { toast } from '../lib/toast';
 import { dataApiCall } from '../lib/dataApi';
 import { formatRut } from '../utils/rutValidation';
@@ -31,6 +32,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
     const [vistaPrevia, setVistaPrevia] = useState(null);
     const [enlazando, setEnlazando] = useState(null);  // "posición:idProducto" en curso
     const [aplicandoCaja, setAplicandoCaja] = useState(null);  // id de producto en curso
+    const [segundos, setSegundos] = useState(0);         // lo que lleva pensando la IA
 
     // Evita que una respuesta que llega tarde escriba sobre una pantalla ya
     // cerrada: leer una factura tarda, y el usuario puede cerrar mientras tanto.
@@ -65,22 +67,20 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
 
         (async () => {
             try {
-                const foto = await achicarImagen(archivo);
+                // Fase 2b: la foto va más grande (2048 px) para que se lean bien
+                // los números chicos de cada columna.
+                const foto = await achicarImagen(archivo, 2048, 0.85);
                 if (!vivo.current) return;
                 setVistaPrevia(foto.dataUrl);
 
-                // Dos minutos de plazo, no los 12 segundos del resto del sistema:
-                // una factura de 20 renglones se lee en unos 20, pero una foto
-                // pesada o borrosa da más trabajo. Lo que no puede pasar es quedar
-                // esperando para siempre — de ahí el corte. Este camino no toca el
-                // detector de conexión, así que tardar no manda la app a offline.
-                const r = await fetchConLimite('/api/ai/factura-pedido', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    credentials: 'include',
-                    body: JSON.stringify({ companyId: activeCompanyId, imagen: foto.dataUrl }),
-                }, 120000);
-                const data = await r.json().catch(() => null);
+                // La IA piensa sin apuro, en segundo plano: esto pregunta cada
+                // pocos segundos hasta que termina (ver lecturaFactura.js). Este
+                // camino no toca el detector de conexión, así que tardar no manda
+                // la app a offline.
+                const data = await leerFacturaConIA(
+                    { companyId: activeCompanyId, imagen: foto.dataUrl },
+                    { onEspera: (s) => vivo.current && setSegundos(s), sigue: () => vivo.current },
+                );
                 if (!vivo.current) return;
 
                 if (!data) { setError('El servidor respondió algo que no se entiende.'); setEstado('error'); return; }
@@ -97,7 +97,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                 if (!vivo.current) return;
                 const porTiempo = e?.name === 'TimeoutError' || e?.name === 'AbortError';
                 setError(porTiempo
-                    ? 'La lectura se pasó de los dos minutos. Puede que la foto esté muy pesada o borrosa: probá sacarla más de cerca y con buena luz.'
+                    ? 'No hubo respuesta del servidor. Revisa la conexión y vuelve a intentarlo.'
                     : 'No se pudo enviar la foto: ' + e.message);
                 setEstado('error');
             }
@@ -257,9 +257,12 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             )}
                             <Loader2 size={32} className="animate-spin text-[var(--color-primary)]" />
                             <div>
-                                <p className="font-bold text-[var(--color-text)]">Leyendo la factura…</p>
+                                <p className="font-bold text-[var(--color-text)]">
+                                    Leyendo la factura… {segundos > 0 && <span className="tabular-nums">{reloj(segundos)}</span>}
+                                </p>
+                                <p className="text-sm text-[var(--color-text)]">{queHace(segundos)}</p>
                                 <p className="text-sm text-[var(--color-text-muted)]">
-                                    Puede tardar hasta medio minuto. No cierres esta ventana.
+                                    Puede tardar uno o dos minutos: la IA revisa cada número. No cierres esta ventana.
                                 </p>
                             </div>
                         </div>
@@ -278,6 +281,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             {sinEmparejar.length > 0 && (
                                 <Afuera renglones={sinEmparejar} plata={plata} />
                             )}
+                            <CuadreFactura cuadre={resultado?.cuadre} plata={plata} />
                         </div>
                     )}
 
@@ -301,6 +305,8 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             />
 
                             <ModeloDeLaFactura resultado={resultado} onClose={onClose} />
+
+                            <CuadreFactura cuadre={resultado.cuadre} plata={plata} />
 
                             {resultado.yaCargada && (
                                 <div className="flex gap-3 p-4 rounded-xl bg-yellow-500/10 border border-yellow-500/30">
@@ -383,7 +389,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                         </p>
                                         {resultado.porCaja.map((c, idx) => (
                                             <p key={idx} className="text-[var(--color-text)] break-words">
-                                                · {c.producto}: {c.cantidad} × {plata(c.costo)} ({c.unidades} por caja)
+                                                · {c.producto}: {c.cantidad} × {plata(c.costo)} ({c.unidades} por caja{c.sueltas ? ` + ${c.sueltas} sueltas` : ''})
                                             </p>
                                         ))}
                                     </div>
@@ -451,8 +457,12 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             {resultado.factura?.totalImpreso > 0 && (
                                 <p className={`text-sm ${resultado.factura.diferencia ? 'text-yellow-400' : 'text-[var(--color-text-muted)]'}`}>
                                     La factura dice {plata(resultado.factura.totalImpreso)} de neto.
+                                    {/* Si lo que falta es el flete, la diferencia no es
+                                        un renglón que quedó afuera: lo explica el cuadre. */}
                                     {resultado.factura.diferencia
-                                        ? ` Faltan ${plata(resultado.factura.diferencia)} por lo que quedó afuera.`
+                                        ? (resultado.cuadre?.fleteSinSumar
+                                            ? ` El costo cargado no incluye el flete (${plata(resultado.cuadre.fletes)}).`
+                                            : ` Faltan ${plata(resultado.factura.diferencia)} por lo que quedó afuera.`)
                                         : ' Cuadra con lo cargado.'}
                                 </p>
                             )}
@@ -561,6 +571,8 @@ const ProveedorDeLaFactura = ({ info, pedidoId, onGuardado }) => {
 // cantidades y el IVA quedaron como se leyeron. Y los renglones que el modelo
 // dice que vienen en cajas, pero sin saber cuántas trae cada una, se listan
 // para completarlos en Cajas de compra.
+const PARTE = { neto: 'neto', flete: 'flete', adicional: 'impuesto adicional' };
+
 const ModeloDeLaFactura = ({ resultado, onClose }) => {
     const m = resultado?.modeloFactura;
     const d = resultado?.modeloDescartado;
@@ -573,6 +585,7 @@ const ModeloDeLaFactura = ({ resultado, onClose }) => {
                     <FileText size={14} className="shrink-0 mt-0.5" />
                     <span>
                         Leída con el modelo «{m.nombre}» de {m.proveedor}
+                        {m.costosPorModelo > 0 && m.costo?.length > 1 && ` · costo = ${m.costo.map((p) => PARTE[p]).join(' + ')}`}
                         {m.ivaEnCero > 0 && ` · IVA en 0 en ${m.ivaEnCero === 1 ? 'un renglón' : `${m.ivaEnCero} renglones`}: la factura es exenta`}
                     </span>
                 </p>

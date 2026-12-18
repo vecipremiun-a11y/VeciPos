@@ -1,42 +1,66 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, FileText, Camera, Loader2, Pencil, Trash2, Plus, AlertTriangle, BadgeCheck } from 'lucide-react';
+import {
+    X, FileText, Camera, Loader2, Pencil, Trash2, Plus, AlertTriangle, BadgeCheck, Search, FlaskConical, MessageSquareText,
+} from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { useStore } from '../store/useStore';
 import { achicarImagen } from '../lib/dictado';
-import { fetchConLimite } from '../lib/conectividad';
+import { leerFacturaConIA, reloj, queHace } from '../lib/lecturaFactura';
+import { calcularRenglones, cuadrarFactura, corregirCantidades } from '../lib/cuadreFactura';
 import { dataApiCall } from '../lib/dataApi';
 import { toast } from '../lib/toast';
 import { formatRut } from '../utils/rutValidation';
 import { formatCurrency } from '../utils/formatCurrency';
+import CuadreFactura from './CuadreFactura';
 
-// Modelos de factura de un proveedor (Facturas Fase 2, migración 0050).
+// Modelos de factura de un proveedor (Facturas Fase 2, migraciones 0050 y 0051).
 //
 // Kevin, 15-dic-2026: que el lector de facturas sepa qué factura está leyendo.
 // Coca Cola manda dos tipos —con IVA y de zona franca— y los dos se cargan por
-// foto. Acá se sube una factura de ejemplo de cada tipo: el sistema describe
-// cómo está armada, la persona lo revisa y lo guarda. Desde ahí, cada factura
-// de ese proveedor se lee con su modelo.
+// foto. Acá se sube una factura de ejemplo de cada tipo: la IA la estudia
+// (mira cómo está armada e investiga al proveedor y sus impuestos), la persona
+// lo revisa y lo guarda. Desde ahí, cada factura de ese proveedor se lee con su
+// modelo.
 //
-// Nada se guarda sin revisar: lo que dice la IA de la factura de ejemplo es una
-// propuesta, y cada campo se puede corregir antes de guardar.
+// Fase 2b, 17-dic-2026: la pantalla muestra la cuenta del costo de cada
+// renglón como la haría un contador (en Coca Cola, neto + flete ÷ 6) y si la
+// lectura cuadra con los totales. Si la IA entendió algo mal, se le explica con
+// palabras («Explícale más») y vuelve a mirar la factura. Y se puede probar el
+// modelo con el lector de facturas antes de guardarlo.
+//
+// Nada se guarda sin revisar: lo que dice la IA es una propuesta, y cada campo
+// se puede corregir antes de guardar.
 
 const CANTIDAD = { renglon: 'Según cada renglón', cajas: 'En cajas', unidades: 'En unidades sueltas' };
+const FORMATO = { numero: 'Un número', cajas_sueltas: 'Cajas/sueltas (1/0 = 1 caja)' };
 const IVA = { renglon: 'Lleva IVA (según cada renglón)', exenta: 'Exenta: sin IVA' };
+const COSTO = {
+    '': 'Como lo lea la IA',
+    neto: 'Neto del renglón',
+    'neto+flete': 'Neto + flete del renglón',
+    'neto+adicional': 'Neto + impuesto adicional',
+    'neto+flete+adicional': 'Neto + flete + impuesto adicional',
+};
 const TOPE = 6;
+const EJEMPLOS = 6;
 
 const VACIO = {
     name: '', howToRecognize: '', quantityUnit: 'renglon', taxMode: 'renglon', pricesIncludeTax: false,
     columns: '', skip: '', notes: '', example: [], active: true,
+    costParts: [], quantityFormat: 'numero', knowledge: '',
 };
 
 const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
     const { activeCompanyId } = useStore();
     const [estado, setEstado] = useState('cargando');   // cargando | lista | leyendo | form | sinTabla
+    const [espera, setEspera] = useState({ modo: 'modelo', segundos: 0 });
     const [modelos, setModelos] = useState([]);
     const [form, setForm] = useState(null);
     const [error, setError] = useState(null);
     const [guardando, setGuardando] = useState(false);
     const input = useRef(null);
+    const inputPrueba = useRef(null);
 
     // Leer una factura tarda: si se cierra mientras tanto, la respuesta no escribe.
     const vivo = useRef(true);
@@ -56,66 +80,135 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
 
     useEffect(() => { cargar(); }, [cargar]);
 
+    /** Le pide algo a la IA y espera, mostrando el reloj. Vuelve a `volverA` si falla. */
+    const conIA = async (modo, cuerpo, volverA) => {
+        setError(null);
+        setEspera({ modo, segundos: 0 });
+        setEstado('leyendo');
+        try {
+            const data = await leerFacturaConIA(
+                { companyId: activeCompanyId, supplierId: supplier.id, modo, ...cuerpo },
+                { onEspera: (s) => vivo.current && setEspera({ modo, segundos: s }), sigue: () => vivo.current },
+            );
+            if (!vivo.current || !data) return null;
+            if (!data.success) {
+                setError(data.message || data.error || 'No se pudo leer la factura.');
+                setEstado(volverA);
+                return null;
+            }
+            return data;
+        } catch (err) {
+            if (!vivo.current) return null;
+            setError('No se pudo enviar la foto: ' + err.message);
+            setEstado(volverA);
+            return null;
+        }
+    };
+
     const elegirFoto = async (e) => {
         const archivo = e.target.files?.[0];
         e.target.value = '';
         if (!archivo) return;
-        setError(null);
-        setEstado('leyendo');
+        // La que se lee (grande, para los números chicos) y una miniatura para la lista.
+        let foto, mini;
         try {
-            // La que se lee, y una miniatura para reconocer el modelo en la lista.
-            const [foto, mini] = await Promise.all([achicarImagen(archivo), achicarImagen(archivo, 360, 0.6)]);
-            const r = await fetchConLimite('/api/ai/factura-pedido', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({ companyId: activeCompanyId, modo: 'modelo', supplierId: supplier.id, imagen: foto.dataUrl }),
-            }, 120000);
-            const data = await r.json().catch(() => null);
-            if (!vivo.current) return;
-            if (!data?.success) {
-                setError(data?.message || data?.error || 'No se pudo leer la factura.');
-                setEstado('lista');
-                return;
-            }
-            setForm({
-                modelo: { ...VACIO, ...data.propuesta },
-                miniatura: mini.dataUrl,
-                rut: data.rut || null,
-                tipoDocumento: data.tipoDocumento,
-                guardarRut: Boolean(data.rut?.guardable),
-                usarEjemplo: (data.propuesta?.example || []).length > 0,
-                desdeFoto: true,
-            });
-            setEstado('form');
+            [foto, mini] = await Promise.all([achicarImagen(archivo, 2048, 0.85), achicarImagen(archivo, 360, 0.6)]);
         } catch (err) {
-            if (!vivo.current) return;
-            const porTiempo = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-            setError(porTiempo
-                ? 'La lectura pasó de los dos minutos. Prueba con una foto más cerca y con buena luz.'
-                : 'No se pudo enviar la foto: ' + err.message);
-            setEstado('lista');
+            setError(err.message || 'No se pudo abrir la imagen.');
+            return;
         }
+        const data = await conIA('modelo', { imagen: foto.dataUrl }, 'lista');
+        if (!data) return;
+        setForm({
+            modelo: { ...VACIO, ...data.propuesta },
+            miniatura: mini.dataUrl,
+            foto: foto.dataUrl,
+            renglones: data.muestra?.renglones || data.propuesta?.example || [],
+            totales: data.muestra?.totales || null,
+            busquedas: data.busquedas || [],
+            rut: data.rut || null,
+            tipoDocumento: data.tipoDocumento,
+            guardarRut: Boolean(data.rut?.guardable),
+            usarEjemplo: (data.propuesta?.example || []).length > 0,
+            desdeFoto: true,
+        });
+        setEstado('form');
     };
 
     const editar = (m) => {
         setError(null);
         // Sin la miniatura: no se cambia al editar, y así no viaja de vuelta.
-        setForm({ modelo: { ...VACIO, ...m, sampleImage: undefined }, usarEjemplo: (m.example || []).length > 0 });
+        setForm({
+            modelo: { ...VACIO, ...m, sampleImage: undefined },
+            renglones: m.example || [],
+            totales: null,
+            usarEjemplo: (m.example || []).length > 0,
+        });
         setEstado('form');
     };
     const aMano = () => {
         setError(null);
-        setForm({ modelo: { ...VACIO }, usarEjemplo: false });
+        setForm({ modelo: { ...VACIO }, renglones: [], totales: null, usarEjemplo: false });
         setEstado('form');
+    };
+
+    /** El modelo como está en la pantalla, con sus renglones de ejemplo. */
+    const modeloDelForm = (f) => ({
+        ...f.modelo,
+        example: f.usarEjemplo ? (f.renglones || []).slice(0, EJEMPLOS) : [],
+    });
+
+    // «Explícale más»: la IA vuelve a mirar la factura con la explicación.
+    const corregir = async (explicacion) => {
+        if (!form?.foto || !explicacion.trim()) return;
+        const actual = form;
+        const data = await conIA('corregir', { imagen: actual.foto, modelo: modeloDelForm(actual), explicacion }, 'form');
+        if (!data) return;
+        setForm({
+            ...actual,
+            modelo: {
+                ...VACIO, ...data.propuesta,
+                // El nombre y si se usa los decidió la persona: no los cambia la IA.
+                id: actual.modelo.id, name: actual.modelo.name || data.propuesta.name, active: actual.modelo.active,
+            },
+            renglones: data.muestra?.renglones || actual.renglones,
+            totales: data.muestra?.totales || actual.totales,
+            busquedas: [...(actual.busquedas || []), ...(data.busquedas || [])],
+            explicado: explicacion,
+            prueba: null,
+        });
+        setEstado('form');
+        toast('Modelo corregido con tu explicación. Revisa los cambios antes de guardar.', 'success');
+    };
+
+    // «Probar»: el lector de facturas lee la factura con este modelo, sin crear nada.
+    const probar = async () => {
+        if (!form?.foto) return;
+        const actual = form;
+        const data = await conIA('probar', { imagen: actual.foto, modelo: modeloDelForm(actual) }, 'form');
+        if (!data) return;
+        setForm({ ...actual, prueba: data });
+        setEstado('form');
+    };
+
+    // Editando un modelo guardado no hay foto en memoria: se sube de nuevo, sin leerla todavía.
+    const fotoParaProbar = async (e) => {
+        const archivo = e.target.files?.[0];
+        e.target.value = '';
+        if (!archivo) return;
+        try {
+            const foto = await achicarImagen(archivo, 2048, 0.85);
+            if (vivo.current) setForm((f) => f && ({ ...f, foto: foto.dataUrl }));
+        } catch (err) {
+            setError(err.message || 'No se pudo abrir la imagen.');
+        }
     };
 
     const guardar = async () => {
         if (guardando || !form?.modelo?.name?.trim()) return;
         setGuardando(true);
         const modelo = {
-            ...form.modelo,
-            example: form.usarEjemplo ? form.modelo.example : [],
+            ...modeloDelForm(form),
             // La miniatura solo viaja si hay una nueva: editar el texto no la borra.
             ...(form.miniatura ? { sampleImage: form.miniatura } : {}),
         };
@@ -158,11 +251,12 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
         setModelos((lista) => lista.filter((x) => x.id !== m.id));
     };
 
-    const cerrarForm = () => { setForm(null); setEstado('lista'); };
+    const cerrarForm = () => { setForm(null); setError(null); setEstado('lista'); };
+    const ocupado = estado === 'leyendo' || guardando;
 
     return createPortal(
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-3 sm:p-4">
-            <div className="glass modal-solido rounded-2xl w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden border border-[var(--glass-border)]">
+            <div className="glass modal-solido rounded-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden border border-[var(--glass-border)]">
 
                 <div className="p-4 border-b border-[var(--glass-border)] flex justify-between items-center gap-3">
                     <div className="flex items-center gap-2 min-w-0">
@@ -174,7 +268,7 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
                     <button
                         type="button"
                         onClick={onClose}
-                        disabled={estado === 'leyendo' || guardando}
+                        disabled={ocupado}
                         className="p-2 hover:bg-[var(--glass-bg)] rounded-lg transition-colors disabled:opacity-40"
                         aria-label="Cerrar"
                     >
@@ -202,21 +296,24 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
                         </p>
                     )}
 
-                    {estado === 'leyendo' && (
-                        <div className="flex flex-col items-center gap-3 py-10 text-center">
-                            <Loader2 size={32} className="animate-spin text-[var(--color-primary)]" />
-                            <p className="font-bold text-[var(--color-text)]">Leyendo la factura de ejemplo…</p>
-                            <p className="text-sm text-[var(--color-text-muted)]">Puede tardar hasta medio minuto. No cierres esta ventana.</p>
-                        </div>
-                    )}
+                    {estado === 'leyendo' && <Esperando modo={espera.modo} segundos={espera.segundos} />}
 
                     {estado === 'lista' && (
                         <Lista modelos={modelos} proveedor={supplier.name} onEditar={editar} onBorrar={borrar} />
                     )}
 
                     {estado === 'form' && form && (
-                        <FormModelo form={form} setForm={setForm} proveedor={supplier.name} />
+                        <FormModelo
+                            form={form}
+                            setForm={setForm}
+                            proveedor={supplier.name}
+                            onCorregir={corregir}
+                            onProbar={probar}
+                            onSubirFoto={() => inputPrueba.current?.click()}
+                            onCerrar={onClose}
+                        />
                     )}
+                    <input ref={inputPrueba} type="file" accept="image/*" onChange={fotoParaProbar} className="hidden" />
                 </div>
 
                 <div className="p-4 border-t border-[var(--glass-border)] flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
@@ -270,6 +367,26 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
     );
 };
 
+const TEXTO_ESPERA = {
+    modelo: { titulo: 'Estudiando la factura de ejemplo', nota: 'Puede tardar unos 3 minutos: la IA lee cada columna, investiga al proveedor y sus impuestos y revisa las cuentas.' },
+    corregir: { titulo: 'Corrigiendo el modelo con tu explicación', nota: 'Puede tardar unos 3 minutos: la IA vuelve a mirar la factura.' },
+    probar: { titulo: 'Probando el modelo con el lector de facturas', nota: 'Puede tardar uno o dos minutos. No se crea ningún pedido.' },
+};
+
+const Esperando = ({ modo, segundos }) => {
+    const t = TEXTO_ESPERA[modo] || TEXTO_ESPERA.modelo;
+    return (
+        <div className="flex flex-col items-center gap-3 py-10 text-center">
+            <Loader2 size={32} className="animate-spin text-[var(--color-primary)]" />
+            <p className="font-bold text-[var(--color-text)]">
+                {t.titulo}… {segundos > 0 && <span className="tabular-nums">{reloj(segundos)}</span>}
+            </p>
+            <p className="text-sm text-[var(--color-text)]">{queHace(segundos, modo === 'probar' ? 'leer' : modo)}</p>
+            <p className="text-sm text-[var(--color-text-muted)] max-w-md">{t.nota} No cierres esta ventana.</p>
+        </div>
+    );
+};
+
 const Lista = ({ modelos, proveedor, onEditar, onBorrar }) => {
     if (!modelos.length) {
         return (
@@ -277,7 +394,7 @@ const Lista = ({ modelos, proveedor, onEditar, onBorrar }) => {
                 <p className="font-bold text-[var(--color-text)]">{proveedor} todavía no tiene modelos de factura</p>
                 <p className="text-sm text-[var(--color-text-muted)] max-w-md mx-auto">
                     Sube una foto de cada tipo de factura que te manda (por ejemplo, con IVA y de zona franca).
-                    El sistema la describe, tú la revisas, y desde ahí sus facturas se leen con ese modelo.
+                    La IA la estudia, tú la revisas, y desde ahí sus facturas se leen con ese modelo.
                 </p>
             </div>
         );
@@ -299,8 +416,11 @@ const Lista = ({ modelos, proveedor, onEditar, onBorrar }) => {
                             {!m.active && <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] uppercase bg-red-500/15 text-red-400">No se usa</span>}
                         </p>
                         <p className="text-xs text-[var(--color-text-muted)]">
-                            Cantidad: {CANTIDAD[m.quantityUnit]} · {IVA[m.taxMode]}{m.pricesIncludeTax ? ' · precios con IVA' : ''}
+                            Cantidad: {CANTIDAD[m.quantityUnit]}{m.quantityFormat === 'cajas_sueltas' ? ' (cajas/sueltas)' : ''} · {IVA[m.taxMode]}{m.pricesIncludeTax ? ' · precios con IVA' : ''}
                         </p>
+                        {m.costParts?.length > 0 && (
+                            <p className="text-xs text-[var(--color-text-muted)]">Costo: {COSTO[m.costParts.join('+')] || m.costParts.join(' + ')}</p>
+                        )}
                         {m.howToRecognize && (
                             <p className="text-xs text-[var(--color-text)] mt-1 break-words">Se reconoce por: {m.howToRecognize}</p>
                         )}
@@ -334,12 +454,42 @@ const Campo = ({ label, children }) => (
     </div>
 );
 
-const FormModelo = ({ form, setForm, proveedor }) => {
+const Seccion = ({ titulo, icono: Icono, children }) => (
+    <div className="rounded-xl border border-[var(--glass-border)] p-3 sm:p-4 space-y-3">
+        <p className="font-bold text-sm text-[var(--color-text)] flex items-center gap-2">
+            {Icono && <Icono size={16} className="text-[var(--color-primary)] shrink-0" />}
+            {titulo}
+        </p>
+        {children}
+    </div>
+);
+
+const FormModelo = ({ form, setForm, proveedor, onCorregir, onProbar, onSubirFoto, onCerrar }) => {
     const { currentCurrency } = useStore();
+    const [explicacion, setExplicacion] = useState('');
+    const [aMano, setAMano] = useState(false);
     const m = form.modelo;
-    const cambiar = (campo, valor) => setForm((f) => ({ ...f, modelo: { ...f.modelo, [campo]: valor } }));
+    const cambiar = (campo, valor) => setForm((f) => ({ ...f, modelo: { ...f.modelo, [campo]: valor }, prueba: null }));
     const plata = (n) => formatCurrency(n, currentCurrency);
     const rut = form.rut;
+    const renglones = useMemo(() => form.renglones || [], [form.renglones]);
+
+    // La cuenta de la pantalla: la misma que hace el servidor al cargar la factura.
+    const revisados = useMemo(() => corregirCantidades(renglones), [renglones]);
+    const calculo = useMemo(
+        () => calcularRenglones(revisados.lineas, { partes: m.costParts, formato: m.quantityFormat }),
+        [revisados, m.costParts, m.quantityFormat],
+    );
+    const cuadre = useMemo(() => (form.totales
+        ? cuadrarFactura({ lineas: revisados.lineas, totales: form.totales, exenta: m.taxMode === 'exenta', partes: m.costParts })
+        : null), [revisados, form.totales, m.taxMode, m.costParts]);
+    const totalCosto = calculo.reduce((s, r) => s + (r.total || 0), 0);
+
+    const cambiarRenglon = (i, campo, valor) => setForm((f) => ({
+        ...f,
+        prueba: null,
+        renglones: f.renglones.map((r, k) => (k === i ? { ...r, [campo]: valor } : r)),
+    }));
 
     return (
         <div className="space-y-4">
@@ -351,7 +501,7 @@ const FormModelo = ({ form, setForm, proveedor }) => {
                     <div className="min-w-0">
                         <p className="font-bold text-blue-400">Esto es lo que entendí de la factura</p>
                         <p className="text-[var(--color-text)] break-words">
-                            {form.tipoDocumento ? `${form.tipoDocumento}. ` : ''}Revisa cada campo y corrige lo que no esté bien antes de guardar.
+                            {form.tipoDocumento ? `${form.tipoDocumento}. ` : ''}Revisa la cuenta del costo y cada campo. Si algo está mal, explícamelo más abajo o corrígelo a mano.
                         </p>
                     </div>
                 </div>
@@ -407,14 +557,28 @@ const FormModelo = ({ form, setForm, proveedor }) => {
             </Campo>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <Campo label="La cantidad viene">
-                    <select value={m.quantityUnit} onChange={(e) => cambiar('quantityUnit', e.target.value)} className="glass-input w-full min-h-11">
-                        {Object.entries(CANTIDAD).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                <Campo label="El costo de cada renglón es">
+                    <select
+                        value={(m.costParts || []).join('+')}
+                        onChange={(e) => cambiar('costParts', e.target.value ? e.target.value.split('+') : [])}
+                        className="glass-input w-full min-h-11"
+                    >
+                        {Object.entries(COSTO).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                     </select>
                 </Campo>
                 <Campo label="IVA">
                     <select value={m.taxMode} onChange={(e) => cambiar('taxMode', e.target.value)} className="glass-input w-full min-h-11">
                         {Object.entries(IVA).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                </Campo>
+                <Campo label="La cantidad viene">
+                    <select value={m.quantityUnit} onChange={(e) => cambiar('quantityUnit', e.target.value)} className="glass-input w-full min-h-11">
+                        {Object.entries(CANTIDAD).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                </Campo>
+                <Campo label="La cantidad se escribe">
+                    <select value={m.quantityFormat} onChange={(e) => cambiar('quantityFormat', e.target.value)} className="glass-input w-full min-h-11">
+                        {Object.entries(FORMATO).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
                     </select>
                 </Campo>
             </div>
@@ -428,6 +592,119 @@ const FormModelo = ({ form, setForm, proveedor }) => {
                 />
                 Los precios impresos incluyen IVA
             </label>
+
+            {renglones.length > 0 && (
+                <Seccion titulo="Así queda el costo de cada producto">
+                    <div className="overflow-x-auto rounded-lg border border-[var(--glass-border)]">
+                        <table className="w-full text-xs min-w-[560px]">
+                            <thead className="bg-[var(--glass-bg)] text-[var(--color-text-muted)]">
+                                <tr>
+                                    <th className="p-2 text-left font-medium">Producto</th>
+                                    <th className="p-2 text-right font-medium">Cajas</th>
+                                    <th className="p-2 text-right font-medium">Costo renglón</th>
+                                    <th className="p-2 text-right font-medium">Costo caja</th>
+                                    <th className="p-2 text-right font-medium">Trae</th>
+                                    <th className="p-2 text-right font-medium">Costo unidad</th>
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[var(--glass-border)]">
+                                {calculo.map((r) => (
+                                    <tr key={r.renglon}>
+                                        <td className="p-2">{r.descripcion}</td>
+                                        <td className="p-2 text-right whitespace-nowrap">{r.cajas}{r.sueltas ? ` + ${r.sueltas} sueltas` : ''}</td>
+                                        <td className="p-2 text-right whitespace-nowrap">{r.total != null ? plata(r.total) : '—'}</td>
+                                        <td className="p-2 text-right whitespace-nowrap">{r.costoCaja != null ? plata(r.costoCaja) : '—'}</td>
+                                        <td className="p-2 text-right whitespace-nowrap">{r.porCaja || '—'}</td>
+                                        <td className="p-2 text-right whitespace-nowrap font-bold">{r.costoUnidad != null ? plata(r.costoUnidad) : '—'}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                            <tfoot className="bg-[var(--glass-bg)]">
+                                <tr>
+                                    <td colSpan="2" className="p-2 text-right font-bold">Costo total (sin IVA)</td>
+                                    <td className="p-2 text-right font-bold whitespace-nowrap">{plata(totalCosto)}</td>
+                                    <td colSpan="3" />
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </div>
+                    <p className="text-xs text-[var(--color-text-muted)]">
+                        «Trae» sale de lo impreso en el renglón (X06 = 6). Al cargar una factura manda la caja guardada de cada producto.
+                    </p>
+                    {revisados.corregidas.length > 0 && (
+                        <p className="text-xs text-blue-400">
+                            {revisados.corregidas.map((c) => `${c.descripcion}: cantidad ${c.leida} → ${c.usada}`).join(' · ')} (corregida con el precio impreso)
+                        </p>
+                    )}
+                    <CuadreFactura cuadre={cuadre} plata={plata} />
+
+                    <button
+                        type="button"
+                        onClick={() => setAMano((v) => !v)}
+                        className="min-h-9 px-3 rounded-lg border border-[var(--glass-border)] text-xs font-bold text-blue-400 hover:bg-[var(--glass-bg)] flex items-center gap-1.5"
+                    >
+                        <Pencil size={14} /> {aMano ? 'Listo' : 'Corregir números a mano'}
+                    </button>
+                    {aMano && <RenglonesEditables renglones={renglones} formato={m.quantityFormat} partes={m.costParts} onCambiar={cambiarRenglon} />}
+
+                    <label className="flex items-start gap-2 text-sm text-[var(--color-text)] cursor-pointer">
+                        <input
+                            type="checkbox"
+                            checked={Boolean(form.usarEjemplo)}
+                            onChange={(e) => setForm((f) => ({ ...f, usarEjemplo: e.target.checked }))}
+                            className="mt-0.5 w-5 h-5 shrink-0"
+                        />
+                        <span>Están bien leídos: usar los primeros {Math.min(EJEMPLOS, renglones.length)} como ejemplo al leer sus facturas</span>
+                    </label>
+                </Seccion>
+            )}
+
+            <Seccion titulo="Explícale más" icono={MessageSquareText}>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                    Si entendió algo mal o le falta saber algo, escríbelo con tus palabras. Vuelve a mirar la factura y corrige el modelo.
+                </p>
+                <textarea
+                    value={explicacion}
+                    onChange={(e) => setExplicacion(e.target.value)}
+                    maxLength={1500}
+                    rows={3}
+                    className="glass-input w-full"
+                    placeholder="Ej: El costo es Neto Total + Flete Total. «1/0» es 1 caja y 0 unidades sueltas."
+                />
+                {form.foto ? (
+                    <button
+                        type="button"
+                        onClick={() => { onCorregir(explicacion); setExplicacion(''); }}
+                        disabled={!explicacion.trim()}
+                        className="min-h-11 px-4 rounded-lg bg-blue-500/20 border border-blue-500/40 text-blue-300 text-sm font-bold disabled:opacity-40 flex items-center justify-center gap-2"
+                    >
+                        <MessageSquareText size={16} /> Corregir con esta explicación
+                    </button>
+                ) : (
+                    <SubirParaVolverAMirar onSubirFoto={onSubirFoto} />
+                )}
+                {form.explicado && (
+                    <p className="text-xs text-green-400 break-words">Corregido con: «{form.explicado}»</p>
+                )}
+            </Seccion>
+
+            <Seccion titulo="Probar con el lector de facturas" icono={FlaskConical}>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                    Lee la factura entera como si la cargaras, con este modelo y tu catálogo, y muestra cómo quedaría. No crea ningún pedido.
+                </p>
+                {form.foto ? (
+                    <button
+                        type="button"
+                        onClick={onProbar}
+                        className="min-h-11 px-4 rounded-lg bg-[var(--color-primary)]/15 border border-[var(--color-primary)]/40 text-[var(--color-primary)] text-sm font-bold flex items-center justify-center gap-2"
+                    >
+                        <FlaskConical size={16} /> {form.prueba ? 'Probar de nuevo' : 'Probar el modelo'}
+                    </button>
+                ) : (
+                    <SubirParaVolverAMirar onSubirFoto={onSubirFoto} />
+                )}
+                {form.prueba && <ResultadoPrueba data={form.prueba} plata={plata} onCerrar={onCerrar} />}
+            </Seccion>
 
             <Campo label="Columnas, de izquierda a derecha">
                 <textarea
@@ -462,43 +739,25 @@ const FormModelo = ({ form, setForm, proveedor }) => {
                 />
             </Campo>
 
-            {m.example?.length > 0 && (
-                <div className="space-y-2">
-                    <p className="text-sm text-[var(--color-text-muted)]">Renglones leídos de la factura de ejemplo</p>
-                    <div className="overflow-x-auto rounded-xl border border-[var(--glass-border)]">
-                        <table className="w-full text-xs min-w-[480px]">
-                            <thead className="bg-[var(--glass-bg)] text-[var(--color-text-muted)]">
-                                <tr>
-                                    <th className="p-2 text-left font-medium">Código</th>
-                                    <th className="p-2 text-left font-medium">Descripción</th>
-                                    <th className="p-2 text-right font-medium">Cant.</th>
-                                    <th className="p-2 text-right font-medium">Costo</th>
-                                    <th className="p-2 text-right font-medium">Total</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[var(--glass-border)]">
-                                {m.example.map((e, i) => (
-                                    <tr key={i}>
-                                        <td className="p-2 whitespace-nowrap">{e.codigo || '—'}</td>
-                                        <td className="p-2">{e.descripcion}{e.empaque ? <span className="text-[var(--color-text-muted)]"> · {e.empaque}</span> : null}</td>
-                                        <td className="p-2 text-right whitespace-nowrap">{e.cantidad}</td>
-                                        <td className="p-2 text-right whitespace-nowrap">{plata(e.costo)}</td>
-                                        <td className="p-2 text-right whitespace-nowrap">{plata(e.totalLinea)}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                    <label className="flex items-start gap-2 text-sm text-[var(--color-text)] cursor-pointer">
-                        <input
-                            type="checkbox"
-                            checked={Boolean(form.usarEjemplo)}
-                            onChange={(e) => setForm((f) => ({ ...f, usarEjemplo: e.target.checked }))}
-                            className="mt-0.5 w-5 h-5 shrink-0"
-                        />
-                        <span>Están bien leídos: usarlos como ejemplo al leer sus facturas</span>
-                    </label>
-                </div>
+            <Campo label="Lo que sabe de estas facturas">
+                <textarea
+                    value={m.knowledge}
+                    onChange={(e) => cambiar('knowledge', e.target.value)}
+                    maxLength={4000}
+                    rows={6}
+                    className="glass-input w-full text-xs"
+                    placeholder="Ej: El flete de cada renglón es parte del costo. X06 es un pack de 6."
+                />
+            </Campo>
+            {form.busquedas?.length > 0 && (
+                <details className="text-xs text-[var(--color-text-muted)]">
+                    <summary className="cursor-pointer flex items-center gap-1.5">
+                        <Search size={14} className="shrink-0" /> Lo que buscó en internet ({form.busquedas.length})
+                    </summary>
+                    <ul className="mt-2 space-y-1">
+                        {form.busquedas.map((b, i) => <li key={i} className="break-all">· {b}</li>)}
+                    </ul>
+                </details>
             )}
 
             <label className="flex items-center gap-2 text-sm text-[var(--color-text)] cursor-pointer">
@@ -510,6 +769,127 @@ const FormModelo = ({ form, setForm, proveedor }) => {
                 />
                 Usar este modelo al leer facturas
             </label>
+        </div>
+    );
+};
+
+const SubirParaVolverAMirar = ({ onSubirFoto }) => (
+    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+        <p className="text-xs text-[var(--color-text-muted)] flex-1">Para esto la IA necesita ver la factura: súbela otra vez.</p>
+        <button
+            type="button"
+            onClick={onSubirFoto}
+            className="min-h-11 px-4 rounded-lg border border-[var(--glass-border)] text-[var(--color-text)] text-sm font-bold hover:bg-[var(--glass-bg)] flex items-center justify-center gap-2"
+        >
+            <Camera size={16} /> Subir la factura
+        </button>
+    </div>
+);
+
+/** Los números de cada renglón, para corregir a mano lo que la IA leyó mal. */
+const RenglonesEditables = ({ renglones, formato, partes, onCambiar }) => {
+    const conSueltas = formato === 'cajas_sueltas';
+    const conFlete = (partes || []).includes('flete') || renglones.some((r) => r.flete != null);
+    const conAdicional = (partes || []).includes('adicional');
+    const numero = (i, campo, valor) => onCambiar(i, campo, valor === '' ? null : Number(valor));
+    const celda = 'glass-input w-full min-h-9 text-xs px-2';
+    return (
+        <div className="overflow-x-auto rounded-lg border border-[var(--glass-border)]">
+            <table className="w-full text-xs min-w-[640px]">
+                <thead className="bg-[var(--glass-bg)] text-[var(--color-text-muted)]">
+                    <tr>
+                        <th className="p-2 text-left font-medium w-20">Código</th>
+                        <th className="p-2 text-left font-medium">Descripción</th>
+                        <th className="p-2 text-right font-medium w-16">Cant.</th>
+                        {conSueltas && <th className="p-2 text-right font-medium w-16">Sueltas</th>}
+                        <th className="p-2 text-right font-medium w-24">Neto</th>
+                        {conFlete && <th className="p-2 text-right font-medium w-20">Flete</th>}
+                        {conAdicional && <th className="p-2 text-right font-medium w-20">Adicional</th>}
+                        <th className="p-2 text-left font-medium w-20">Empaque</th>
+                    </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--glass-border)]">
+                    {renglones.map((r, i) => (
+                        <tr key={i}>
+                            <td className="p-1"><input className={celda} value={r.codigo || ''} onChange={(e) => onCambiar(i, 'codigo', e.target.value || null)} aria-label="Código" /></td>
+                            <td className="p-1"><input className={celda} value={r.descripcion || ''} onChange={(e) => onCambiar(i, 'descripcion', e.target.value)} aria-label="Descripción" /></td>
+                            <td className="p-1"><input className={`${celda} text-right`} type="number" inputMode="decimal" value={r.cantidad ?? ''} onChange={(e) => numero(i, 'cantidad', e.target.value)} aria-label="Cantidad" /></td>
+                            {conSueltas && <td className="p-1"><input className={`${celda} text-right`} type="number" inputMode="numeric" value={r.sueltas ?? ''} onChange={(e) => numero(i, 'sueltas', e.target.value)} aria-label="Sueltas" /></td>}
+                            <td className="p-1"><input className={`${celda} text-right`} type="number" inputMode="decimal" value={r.neto ?? ''} onChange={(e) => numero(i, 'neto', e.target.value)} aria-label="Neto" /></td>
+                            {conFlete && <td className="p-1"><input className={`${celda} text-right`} type="number" inputMode="decimal" value={r.flete ?? ''} onChange={(e) => numero(i, 'flete', e.target.value)} aria-label="Flete" /></td>}
+                            {conAdicional && <td className="p-1"><input className={`${celda} text-right`} type="number" inputMode="decimal" value={r.adicional ?? ''} onChange={(e) => numero(i, 'adicional', e.target.value)} aria-label="Adicional" /></td>}
+                            <td className="p-1"><input className={celda} value={r.empaque || ''} onChange={(e) => onCambiar(i, 'empaque', e.target.value)} aria-label="Empaque" /></td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
+    );
+};
+
+/** Lo que haría el lector de facturas con este modelo. */
+const ResultadoPrueba = ({ data, plata, onCerrar }) => {
+    const p = data.prueba || {};
+    return (
+        <div className="space-y-3">
+            <p className={`flex items-start gap-1.5 text-xs ${data.reconocido ? 'text-green-400' : 'text-amber-400'}`}>
+                {data.reconocido ? <BadgeCheck size={14} className="shrink-0 mt-0.5" /> : <AlertTriangle size={14} className="shrink-0 mt-0.5" />}
+                {data.reconocido
+                    ? 'El lector reconoció este modelo solo.'
+                    : 'El lector no reconoció este modelo solo: mejora «Cómo se reconoce» con algo que esté impreso en la factura.'}
+            </p>
+            <CuadreFactura cuadre={data.cuadre} plata={plata} />
+            <p className="text-sm text-[var(--color-text)]">
+                {p.emparejados} de {p.renglones} renglones encontraron su producto en tu catálogo.
+            </p>
+            {p.items?.length > 0 && (
+                <div className="overflow-x-auto rounded-lg border border-[var(--glass-border)]">
+                    <table className="w-full text-xs min-w-[420px]">
+                        <thead className="bg-[var(--glass-bg)] text-[var(--color-text-muted)]">
+                            <tr>
+                                <th className="p-2 text-left font-medium">Producto</th>
+                                <th className="p-2 text-right font-medium">Cantidad</th>
+                                <th className="p-2 text-right font-medium">Costo unidad</th>
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--glass-border)]">
+                            {p.items.map((i, k) => (
+                                <tr key={k}>
+                                    <td className="p-2">
+                                        <p className="font-medium">{i.producto}</p>
+                                        {i.desdeFactura && i.desdeFactura !== i.producto && (
+                                            <p className="text-[var(--color-text-muted)]">en la factura: {i.desdeFactura}</p>
+                                        )}
+                                    </td>
+                                    <td className="p-2 text-right whitespace-nowrap">
+                                        {i.cantidad}
+                                        {i.unidadesPorCaja ? <span className="text-[var(--color-text-muted)]"> ({i.cajas} × {i.unidadesPorCaja})</span> : null}
+                                    </td>
+                                    <td className="p-2 text-right whitespace-nowrap font-bold">{plata(i.costo)}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+            {p.sinEmparejar?.length > 0 && (
+                <div className="text-xs space-y-1">
+                    <p className="font-bold text-amber-400">Sin producto en el catálogo o con varios parecidos ({p.sinEmparejar.length})</p>
+                    {p.sinEmparejar.map((l, k) => (
+                        <p key={k} className="text-[var(--color-text)] break-words">
+                            · {l.descripcion}{l.cantidad > 0 ? ` — ${l.cantidad} × ${plata(l.costo)}` : ''}
+                        </p>
+                    ))}
+                    <p className="text-[var(--color-text-muted)]">Al cargar la factura de verdad, podrás elegir el producto de cada uno.</p>
+                </div>
+            )}
+            {p.cajasSinDato?.length > 0 && (
+                <p className="text-xs text-amber-400">
+                    Sin saber cuántas unidades trae la caja: {p.cajasSinDato.map((c) => c.producto).join(', ')}.{' '}
+                    <Link to="/orders/cajas" onClick={onCerrar} className="font-bold text-[var(--color-primary)] underline">Abrir Cajas de compra</Link>
+                </p>
+            )}
+            <p className="text-xs text-[var(--color-text-muted)]">Es una prueba: no se creó ningún pedido ni se cambió ningún producto.</p>
         </div>
     );
 };
