@@ -13,6 +13,7 @@
 
 import { mirrorSaleItems } from '../../src/lib/itemNormalization.js';
 import { PRODUCT_COLS_SIN_IMAGEN } from './reportActions.js';
+import { cupoCredito, textoSinCupo } from '../../src/lib/creditoCliente.js';
 
 /** Margen que se le perdona al reloj del equipo por adelantado (5 min). */
 const DESFASE_FUTURO_MS = 5 * 60 * 1000;
@@ -165,18 +166,27 @@ export async function saleCommit(turso, companyId, session, body) {
                     return { success: false, error: 'CREDIT_NOT_ALLOWED', message: 'Este cliente no tiene habilitado el crédito.' };
                 }
                 if (clientRow.credit_limit > 0) {
+                    // La deuda como la ve la caja: lo que falta pagar de cada venta
+                    // a crédito, con los abonos ya descontados (ver clientCreditStatus
+                    // en api/data/actions.js y src/utils/deuda.js). Antes acá se
+                    // sumaba el total entero, y a un cliente que había abonado se lo
+                    // frenaba aunque la caja le mostrara saldo.
                     const debtRes = await turso.execute({
-                        sql: `SELECT COALESCE(SUM(total), 0) as total_debt FROM sales
+                        sql: `SELECT COALESCE(SUM(total - COALESCE(amount_paid, 0)), 0) as total_debt FROM sales
                               WHERE client_id = ? AND company_id = ? AND payment_method = 'Crédito'
-                              AND status NOT IN ('paid', 'cancelled')`,
+                              AND status NOT IN ('paid', 'cancelled')
+                              AND (total - COALESCE(amount_paid, 0)) >= 1`,
                         args: [sale.client.id, companyId],
                     });
                     const currentDebt = parseFloat(debtRes.rows[0]?.total_debt || 0);
-                    if (currentDebt + saleTotal > clientRow.credit_limit) {
+                    // Kevin, 18-dic-2026: límite $50.000, debe $49.000, anota $2.500 →
+                    // «Saldo de crédito disponible: $1.000» (src/lib/creditoCliente.js).
+                    const cupo = cupoCredito({ limite: clientRow.credit_limit, deuda: currentDebt, monto: saleTotal });
+                    if (cupo && !cupo.alcanza) {
                         if (creditBlockMode === 'block') {
-                            return { success: false, error: 'CREDIT_LIMIT_EXCEEDED', message: `Límite de crédito excedido. Límite: $${Number(clientRow.credit_limit).toLocaleString()}, Deuda actual: $${currentDebt.toLocaleString()}` };
+                            return { success: false, error: 'CREDIT_LIMIT_EXCEEDED', message: textoSinCupo(cupo, saleTotal) };
                         }
-                        creditWarning = `Crédito excedido. Límite: $${Number(clientRow.credit_limit).toLocaleString()}, Deuda: $${currentDebt.toLocaleString()}, Nueva deuda: $${(currentDebt + saleTotal).toLocaleString()}`;
+                        creditWarning = textoSinCupo(cupo, saleTotal);
                     }
                 }
             }

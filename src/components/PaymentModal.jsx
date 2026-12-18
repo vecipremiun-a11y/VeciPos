@@ -3,6 +3,7 @@ import { X, Banknote, CreditCard, Landmark, Coins, ArrowLeft, Check, Plus, Trash
 import { cn } from '../lib/utils';
 import { useStore } from '../store/useStore';
 import { formatCurrency } from '../utils/formatCurrency';
+import { cupoCredito, textoSinCupo, textoCercaDelTope } from '../lib/creditoCliente';
 
 const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
     // CLP no tiene decimales, pero productos por kg pueden generar ruido de
@@ -37,19 +38,36 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
     const isClientBlocked = clientData?.client_status === 'blocked';
     const isCreditBlocked = clientData?.client_status === 'credit_blocked' || clientData?.credit_enabled === 0;
     const [creditStatus, setCreditStatus] = useState(null);
+    // Mientras se trae la deuda del cliente no se puede saber si la venta cabe:
+    // con la empresa en «Bloquear», el crédito espera a saberlo (un segundo).
+    const [revisandoCredito, setRevisandoCredito] = useState(false);
 
     useEffect(() => {
+        let vigente = true;
         if (isOpen && posSelectedClient?.id) {
-            getClientCreditStatus(posSelectedClient.id).then(setCreditStatus);
+            setRevisandoCredito(true);
+            getClientCreditStatus(posSelectedClient.id)
+                .then((st) => { if (vigente) setCreditStatus(st); })
+                .finally(() => { if (vigente) setRevisandoCredito(false); });
         } else {
             setCreditStatus(null);
+            setRevisandoCredito(false);
         }
+        return () => { vigente = false; };
     }, [isOpen, posSelectedClient?.id]);
 
-    const creditLimitExceeded = useMemo(() => {
-        if (!creditStatus || !clientData?.credit_limit || clientData.credit_limit <= 0) return false;
-        return (creditStatus.totalDebt + total) > clientData.credit_limit;
+    // El cupo del cliente frente a esta venta (src/lib/creditoCliente.js). Kevin,
+    // 18-dic-2026: límite $50.000, debe $49.000, anota $2.500 → «Saldo de crédito
+    // disponible: $1.000». El aviso de que se acerca al tope, recién cuando le
+    // quedan $5.000 o menos.
+    const cupo = useMemo(() => {
+        if (!creditStatus || !(Number(clientData?.credit_limit) > 0)) return null;
+        return cupoCredito({ limite: clientData.credit_limit, deuda: creditStatus.totalDebt, monto: total });
     }, [creditStatus, clientData, total]);
+    const creditLimitExceeded = Boolean(cupo && !cupo.alcanza);
+    // Con límite, pero sin poder traer la deuda (sin conexión): se dice, y el
+    // servidor lo revisa al sincronizar, como siempre.
+    const creditoSinRevisar = !revisandoCredito && !creditStatus && Number(clientData?.credit_limit) > 0;
 
     const [step, setStep] = useState('select-method'); // 'select-method' | 'payment-details'
     const [method, setMethod] = useState(null);
@@ -498,7 +516,7 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                                             }
                                             if (isCreditBlocked) return;
                                             if (creditLimitExceeded && creditBlockMode === 'block') {
-                                                alert(`El cliente excede su límite de crédito (${formatCurrency(clientData.credit_limit, currentCurrency)}). Venta a crédito bloqueada.`);
+                                                alert(textoSinCupo(cupo, total));
                                                 return;
                                             }
                                             handleMethodSelect('Crédito');
@@ -778,21 +796,43 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                                 </div>
                             )}
 
-                            {/* Credit limit exceeded warning */}
+                            {/* La venta no cabe en el cupo: cuánto le queda de verdad */}
                             {creditLimitExceeded && (
                                 <div className={cn(
-                                    "p-3 rounded-lg flex gap-3 items-center",
+                                    "p-3 rounded-lg flex gap-3 items-start",
                                     creditBlockMode === 'block'
                                         ? "bg-red-500/20 border border-red-500/40"
                                         : "bg-yellow-500/10 border border-yellow-500/30"
                                 )}>
-                                    <ShieldAlert size={18} className={creditBlockMode === 'block' ? "text-red-400 shrink-0" : "text-yellow-400 shrink-0"} />
-                                    <p className={cn("text-sm", creditBlockMode === 'block' ? "text-red-300" : "text-yellow-300")}>
-                                        {creditBlockMode === 'block'
-                                            ? 'Esta venta excede el límite de crédito. No se puede procesar.'
-                                            : 'Advertencia: esta venta excederá el límite de crédito del cliente.'}
-                                    </p>
+                                    <ShieldAlert size={18} className={cn("shrink-0 mt-0.5", creditBlockMode === 'block' ? "text-red-400" : "text-yellow-400")} />
+                                    <div className={cn("text-sm", creditBlockMode === 'block' ? "text-red-300" : "text-yellow-300")}>
+                                        <p className="font-bold">Saldo de crédito disponible: {formatCurrency(cupo.disponible, currentCurrency)}</p>
+                                        <p>
+                                            {creditBlockMode === 'block'
+                                                ? `Esta venta es de ${formatCurrency(total, currentCurrency)}: supera el límite en ${formatCurrency(cupo.exceso, currentCurrency)} y no se puede anotar. Para fiarle esto, primero tiene que abonar.`
+                                                : `Advertencia: esta venta es de ${formatCurrency(total, currentCurrency)} y pasa el límite en ${formatCurrency(cupo.exceso, currentCurrency)}.`}
+                                        </p>
+                                    </div>
                                 </div>
+                            )}
+
+                            {/* Cabe, pero queda cerca del tope: solo con $5.000 o menos */}
+                            {cupo?.aviso && (
+                                <div className="bg-yellow-500/10 border border-yellow-500/30 p-3 rounded-lg flex gap-3 items-center">
+                                    <AlertTriangle size={18} className="text-yellow-400 shrink-0" />
+                                    <p className="text-sm text-yellow-300">{textoCercaDelTope(cupo)}</p>
+                                </div>
+                            )}
+
+                            {revisandoCredito && Number(clientData?.credit_limit) > 0 && (
+                                <p className="text-sm text-[var(--color-text-muted)] flex items-center gap-2">
+                                    <Loader2 size={16} className="animate-spin shrink-0" /> Revisando el saldo de crédito del cliente…
+                                </p>
+                            )}
+                            {creditoSinRevisar && (
+                                <p className="text-sm text-[var(--color-text-muted)]">
+                                    No se pudo revisar el saldo de crédito (sin conexión). Se revisa contra su límite al sincronizar.
+                                </p>
                             )}
 
                             <div className="space-y-4">
@@ -877,7 +917,7 @@ const PaymentModal = ({ isOpen, onClose, total, onConfirm }) => {
                                             : method === 'Transferencia'
                                                 ? !observations
                                                 : method === 'Crédito'
-                                                    ? (creditLimitExceeded && creditBlockMode === 'block')
+                                                    ? ((creditLimitExceeded || revisandoCredito) && creditBlockMode === 'block')
                                                     : (parseFloat(amountPaid) || 0) < safeTotal
                                 )
                             }
