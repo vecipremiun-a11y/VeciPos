@@ -144,8 +144,16 @@ export function limpiarAprendizaje(a) {
         columnas: lista(lect.columnas, 24).map((x) => ({ encabezado: linea(x?.encabezado, 60), contiene: linea(x?.contiene, 160) })),
         // Fase 3b: cómo se llama cada total del pie («TOTAL ($)» es el neto). Sin
         // los montos: es el formato, no esta factura.
-        pie: lista(lect.totales, 12).map((t) => ({ etiqueta: linea(t?.etiqueta, 80), clave: CLAVES_TOTAL.includes(t?.clave) ? t.clave : 'informativo' }))
-            .filter((t) => t.etiqueta),
+        // Fase 3c: los recuadros que van vacíos en este tipo de factura (y el que
+        // se apartó porque no entraba en el total), para que el lector no les
+        // copie el valor del recuadro vecino.
+        pie: [
+            ...lista(lect.totales, 12).map((t) => ({
+                etiqueta: linea(t?.etiqueta, 80),
+                clave: t?.apartado ? 'vacio' : (CLAVES_TOTAL.includes(t?.clave) ? t.clave : 'informativo'),
+            })),
+            ...lista(lect.vacios, 8).map((e) => ({ etiqueta: linea(e, 80), clave: 'vacio' })),
+        ].filter((t) => t.etiqueta),
         operacion: c.operacion || null,
         conceptos: lista(c.conceptos, 30),
         impuestos: lista(c.impuestos, 10),
@@ -153,6 +161,8 @@ export function limpiarAprendizaje(a) {
         productos,
         conocimiento: c.conocimiento || null,
         incognitas: lista(c.incognitas, 20),
+        observaciones: lista(c.observaciones, 3),
+        investigaciones: lista(c.investigaciones, 8),
         conversacion: lista(a.historial, 40).map((h) => ({ de: h?.de === 'persona' ? 'persona' : 'luna', texto: String(h?.texto || '').slice(0, 2500) })),
         fuentes: lista(c.fuentes, 20),
         validacion: {

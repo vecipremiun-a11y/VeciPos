@@ -161,13 +161,16 @@ export function revisarDocumento(lectura) {
     }
     if (alguno('ivaMonto')) agregar('iva', tIva, suma('ivaMonto'), n, n);
     if (alguno('adicional')) agregar('adicional', tAdic, suma('adicional'), n, n);
+    let sobrante = null;
     if (tTotal != null && (tNeto != null || tExento != null)) {
         // El total del pie con sus propias partes: lo único que no depende de
         // los renglones. Los fletes, si van aparte del neto.
         const partes = (tNeto || 0) + (tExento || 0) + (tIva || 0) + (tAdic || 0) + (tOtro || 0) - Math.abs(tRet || 0);
         const conFletes = partes + (tFletes || 0);
-        const usa = tFletes && Math.abs(tTotal - conFletes) < Math.abs(tTotal - partes) ? conFletes : partes;
+        const usaFletes = Boolean(tFletes) && Math.abs(tTotal - conFletes) < Math.abs(tTotal - partes);
+        const usa = usaFletes ? conFletes : partes;
         agregar('total', tTotal, usa, 1, 2);
+        if (Math.abs(tTotal - usa) > 2) sobrante = fueraDelTotal(totales, { tTotal, usa, usaFletes, tNeto, n });
     }
 
     let estado;
@@ -175,7 +178,105 @@ export function revisarDocumento(lectura) {
     else if (problemas.length || controles.some((c) => c.nivel === 'error')) estado = 'diferencias';
     else if (controles.some((c) => c.nivel === 'redondeo')) estado = 'redondeo';
     else estado = 'ok';
-    return { estado, controles, renglones: problemas, dudas, corregidas, lineas };
+    return { estado, controles, renglones: problemas, dudas, corregidas, lineas, ...(sobrante ? { sobrante } : {}) };
+}
+
+// ── Un recuadro del pie que no entra en el total ─────────────────────────────
+//
+// Kevin, 19-dic-2026, factura 9181274 de Zona Franca de Embotelladora Iquique:
+// el pie trae TOTAL CIF 16,16 justo al lado del recuadro «I.V.A. ($)», que va
+// VACÍO. La lectura copió un IVA de $16.116, el total dejó de cuadrar (83.879 +
+// 16.116 + 12.363 ≠ 96.242) y Luna terminó investigando un IVA que no existía,
+// con cinco preguntas y una «diferencia de $179» que ella misma creó.
+//
+// La pista estaba en el propio pie: sin ese recuadro, el total cuadra EXACTO
+// (83.879 + 12.363 = 96.242). Cuando pasa eso, lo primero es volver a mirar ese
+// recuadro, no investigar la diferencia.
+
+const PUEDE_SOBRAR = ['iva', 'adicional', 'otro_cargo', 'exento'];
+const cifras = (v) => String(v ?? '').replace(/\D/g, '');
+
+/** Distancia de edición entre dos cadenas cortas de cifras («1616» y «16116»: 1). */
+function distanciaCifras(a, b) {
+    let antes = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        const ahora = [i];
+        for (let j = 1; j <= b.length; j++) {
+            ahora[j] = Math.min(antes[j] + 1, ahora[j - 1] + 1, antes[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        antes = ahora;
+    }
+    return antes[b.length];
+}
+
+/**
+ * El único recuadro del pie que, si no estuviera, haría cuadrar el total. null
+ * si no hay uno solo.
+ *
+ * `seguro`: si alcanza para apartarlo sin preguntar. No lo es cuando el total
+ * quedaría igual al neto solo (también pasa si se copió el NETO en el TOTAL) ni
+ * cuando lo que sobra es un IVA que sí es el 19 % del neto (entonces lo mal
+ * leído es el total). `parecido`: otro recuadro con cifras casi iguales, el
+ * vecino del que probablemente se copió.
+ */
+function fueraDelTotal(totales, { tTotal, usa, usaFletes, tNeto, n }) {
+    const primero = (clave) => totales.findIndex((t) => t?.clave === clave && valor(t?.valor) != null);
+    const candidatos = [];
+    totales.forEach((t, i) => {
+        if (!PUEDE_SOBRAR.includes(t?.clave) || !(valor(t?.valor) > 0)) return;
+        // Del IVA y del exento se usa solo el primero (como en el control).
+        if (!SE_SUMAN.has(t.clave) && primero(t.clave) !== i) return;
+        if (Math.abs(usa - valor(t.valor) - tTotal) <= 2) candidatos.push(i);
+    });
+    if (candidatos.length !== 1) return null;
+    const i = candidatos[0];
+    const t = totales[i];
+    const v = valor(t.valor);
+
+    // Lo que sí da el total impreso.
+    const quedan = [];
+    totales.forEach((x, k) => {
+        if (k === i || valor(x?.valor) == null) return;
+        const unaVez = ['neto', 'exento', 'iva'].includes(x?.clave) && primero(x.clave) === k;
+        if (unaVez || ['adicional', 'otro_cargo', 'retencion'].includes(x?.clave) || (usaFletes && x?.clave === 'fletes')) {
+            quedan.push({ etiqueta: x.etiqueta || x.clave, valor: x.clave === 'retencion' ? -Math.abs(valor(x.valor)) : valor(x.valor) });
+        }
+    });
+
+    const ivaDeVerdad = t.clave === 'iva' && tNeto > 0 && Math.abs(v - Math.round(tNeto * TASA_IVA / 100)) <= Math.max(2, n);
+    const vecino = totales.find((x, k) => k !== i && valor(x?.valor) != null && cifras(x.valor).length >= 3
+        && distanciaCifras(cifras(x.valor), cifras(v)) <= 1);
+    return {
+        indice: i,
+        etiqueta: t.etiqueta || t.clave,
+        clave: t.clave,
+        valor: v,
+        total: tTotal,
+        quedan,
+        seguro: quedan.length >= 2 && !ivaDeVerdad,
+        ...(vecino ? { parecido: { etiqueta: vecino.etiqueta || vecino.clave, valor: valor(vecino.valor) } } : {}),
+    };
+}
+
+/** «TOTAL ($)» $83.879 + «IMPUESTOS ADICIONALES» $12.363 */
+function textoSuma(quedan) {
+    return quedan.map((q, k) => `${k ? (q.valor < 0 ? ' − ' : ' + ') : ''}«${q.etiqueta}» ${pesos(Math.abs(q.valor))}`).join('');
+}
+
+/**
+ * Aparta de la lectura el recuadro que no entra en el total, si es seguro: pasa
+ * a «informativo» (no es un cobro de esta factura) y queda un aviso para la
+ * persona. Así nadie investiga una diferencia que salió de un número mal
+ * copiado. Devuelve { lectura, aviso } (aviso null si no apartó nada).
+ */
+export function apartarFueraDelTotal(lectura) {
+    const s = revisarDocumento(lectura).sobrante;
+    if (!s?.seguro) return { lectura, aviso: null };
+    const aviso = `«${s.etiqueta}»: se leyó ${pesos(s.valor)}, pero el total a pagar impreso (${pesos(s.total)}) no lo incluye: `
+        + `${textoSuma(s.quedan)} = ${pesos(s.total)}. No se cuenta como un cobro de esta factura`
+        + `${s.parecido ? ` (seguramente se copió el valor de «${s.parecido.etiqueta}», ${cant(s.parecido.valor)})` : ''}. Compáralo con el papel.`;
+    const totales = (lectura.totales || []).map((t, k) => (k === s.indice ? { ...t, clave: 'informativo', apartado: true } : t));
+    return { lectura: { ...lectura, totales, avisos: [...(lectura.avisos || []), aviso] }, aviso };
 }
 
 /** Lo que la IA tiene que volver a mirar, en palabras, para la segunda mirada. */
@@ -193,6 +294,15 @@ export function paraVolverAMirar(rev) {
     }
     for (const c of rev?.controles || []) {
         if (c.nivel === 'ok') continue;
+        const s = c.clave === 'total' ? rev.sobrante : null;
+        if (s) {
+            // Lo que se le pide es mirar UN recuadro, no investigar la diferencia.
+            t.push(`Total de la factura: el total a pagar que copiaste (${pesos(s.total)}) es exactamente ${textoSuma(s.quedan)}. `
+                + `«${s.etiqueta}» (${pesos(s.valor)}) no entra en esa suma. Antes que nada, mira con zoom el recuadro «${s.etiqueta}»: `
+                + '¿tiene un monto impreso o está vacío? Si está vacío, sácalo de `totales` y anótalo en `vacios`.'
+                + (s.parecido ? ` Ojo: «${s.parecido.etiqueta}» vale ${cant(s.parecido.valor)} y sus cifras se parecen: no copies el valor del recuadro vecino.` : ''));
+            continue;
+        }
         t.push(`${NOMBRE_CONTROL[c.clave] || c.clave}: la suma de los renglones da ${pesos(c.calculado)} y el total impreso que copiaste es ${pesos(c.factura)} (diferencia ${pesos(c.diferencia)}).`);
     }
     for (const d of rev?.dudas || []) t.push(`Renglón ${d.renglon} («${d.descripcion}»): anotaste esta duda: ${d.texto}`);
@@ -252,7 +362,7 @@ export function reglasDe(comprension) {
 const QUE_ES_RECUPERABLE = {
     si: 'se recupera como crédito: no es costo',
     no: 'no se recupera: es costo',
-    preguntar: 'falta saber si tu empresa lo recupera',
+    preguntar: 'está en el costo de compra; falta saber si tu empresa lo recupera',
 };
 
 /**
@@ -334,16 +444,36 @@ export function calcularCostos(lineas, reglas) {
         }
         const costoCaja = costo != null && q > 0 && !sueltas && !continua ? red(costo / q) : null;
         const costoUnidad = costo != null && unidades ? red(costo / unidades) : null;
+        // Fase 3c, Kevin 19-dic-2026: «mostrar primero el costo de compra y
+        // después lo tributario». El costo de compra lleva lo que se pagó,
+        // también los impuestos que no se sabe si la empresa recupera; `costo`
+        // (el de inventario, el que usa la carga de compras) los deja fuera
+        // hasta saberlo. Sin impuestos en duda, son el mismo.
+        const costoCompra = costo != null ? red(costo + pendientes) : null;
+        const pack = q > 0 && !sueltas && !continua;
+        const costoCajaCompra = costoCompra != null && pack ? red(costoCompra / q) : null;
+        const costoUnidadCompra = costoCompra != null && unidades ? red(costoCompra / unidades) : null;
 
         const partesCosto = [neto != null ? pesos(neto) : null, rg.incluyeFlete && flete ? pesos(flete) : null,
             ...impuestos.filter((x) => x.recuperable === 'no').map((x) => pesos(x.monto))].filter(Boolean);
-        if (costo != null) pasos.push(`Costo de inventario: ${partesCosto.join(' + ')} = ${pesos(costo)}`);
-        if (costoUnidad != null) {
-            pasos.push(continua
-                ? `${pesos(costo)} ÷ ${cant(unidades)} ${continua} = ${pesos(costoUnidad)} por ${continua}`
-                : `${pesos(costo)} ÷ ${cant(unidades)} unidades = ${pesos(costoUnidad)} por unidad`);
+        if (pendientes && costoCompra != null) {
+            const partesCompra = [...partesCosto, ...impuestos.filter((x) => x.recuperable === 'preguntar').map((x) => pesos(x.monto))];
+            pasos.push(`Costo de compra: ${partesCompra.join(' + ')} = ${pesos(costoCompra)}`);
+            if (costoUnidadCompra != null) {
+                pasos.push(continua
+                    ? `${pesos(costoCompra)} ÷ ${cant(unidades)} ${continua} = ${pesos(costoUnidadCompra)} por ${continua}`
+                    : `${pesos(costoCompra)} ÷ ${cant(unidades)} unidades = ${pesos(costoUnidadCompra)} por unidad`);
+            }
+            pasos.push(`Si tu empresa recupera esos ${pesos(pendientes)} como crédito: ${partesCosto.join(' + ')} = ${pesos(costo)}`
+                + (costoUnidad != null ? ` (${pesos(costoUnidad)} por ${continua || 'unidad'})` : ''));
+        } else {
+            if (costo != null) pasos.push(`Costo de inventario: ${partesCosto.join(' + ')} = ${pesos(costo)}`);
+            if (costoUnidad != null) {
+                pasos.push(continua
+                    ? `${pesos(costo)} ÷ ${cant(unidades)} ${continua} = ${pesos(costoUnidad)} por ${continua}`
+                    : `${pesos(costo)} ÷ ${cant(unidades)} unidades = ${pesos(costoUnidad)} por unidad`);
+            }
         }
-        if (pendientes) pasos.push(`Sin sumar todavía: ${pesos(pendientes)} de impuestos que no sé si tu empresa recupera`);
 
         return {
             renglon: k,
@@ -366,6 +496,9 @@ export function calcularCostos(lineas, reglas) {
             unidades,
             costoCaja,
             costoUnidad,
+            costoCompra,
+            costoCajaCompra,
+            costoUnidadCompra,
             pasos,
         };
     });
@@ -382,6 +515,7 @@ export function calcularCostos(lineas, reglas) {
             noRecuperables: total('noRecuperables'),
             pendientes: total('pendientes'),
             costo: total('costo'),
+            costoCompra: total('costoCompra'),
             porImpuesto,
         },
     };
@@ -396,16 +530,25 @@ export function porQueCuesta(f) {
     for (const c of f.cargos) if (c.esCosto) suma.push(`el ${c.nombre.toLowerCase()} de ${pesos(c.monto)}`);
     for (const x of f.impuestos) {
         if (x.recuperable === 'no') suma.push(`${x.nombre}${x.tasa != null ? ` de ${pct(x.tasa)}` : ''} (${pesos(x.monto)}), que no se recupera`);
+        else if (x.recuperable === 'preguntar') suma.push(`${x.nombre}${x.tasa != null ? ` de ${pct(x.tasa)}` : ''} (${pesos(x.monto)})`);
     }
     const recup = f.impuestos.filter((x) => x.recuperable === 'si');
-    let frase = `${f.descripcion} cuesta ${pesos(f.costo)}`;
-    if (f.costoUnidad != null) frase += f.medida && MEDIDA_CONTINUA[f.medida]
-        ? ` (${pesos(f.costoUnidad)} por ${f.medida})`
-        : ` (${pesos(f.costoUnidad)} por unidad, ${cant(f.unidades)} unidades)`;
+    const enDuda = f.impuestos.filter((x) => x.recuperable === 'preguntar');
+    // El costo de compra primero (con lo que se pagó); el de si se recupera, después.
+    const total = f.costoCompra ?? f.costo;
+    const unidad = f.costoUnidadCompra ?? f.costoUnidad;
+    const porMedida = (v) => (f.medida && MEDIDA_CONTINUA[f.medida] ? `${pesos(v)} por ${f.medida}` : `${pesos(v)} por unidad`);
+    let frase = `${f.descripcion} cuesta ${pesos(total)}`;
+    if (unidad != null) frase += f.medida && MEDIDA_CONTINUA[f.medida]
+        ? ` (${porMedida(unidad)})`
+        : ` (${porMedida(unidad)}, ${cant(f.unidades)} unidades)`;
     const y = suma.length > 1 ? `${suma.slice(0, -1).join(', ')} y ${suma[suma.length - 1]}` : suma[0];
     frase += ` porque ${lista}${y ? `, y se suma ${y}` : ''}.`;
     if (recup.length) frase += ` ${recup.map((x) => `${x.nombre} (${pesos(x.monto)})`).join(' y ')} no es costo: se recupera como crédito.`;
-    if (f.pendientes) frase += ` Falta saber si ${pesos(f.pendientes)} de impuestos son costo.`;
+    if (enDuda.length) {
+        frase += ` Si tu empresa recupera ${enDuda.map((x) => x.nombre).join(' y ')} como crédito, queda en ${pesos(f.costo)}`
+            + `${f.costoUnidad != null ? ` (${porMedida(f.costoUnidad)})` : ''}.`;
+    }
     return frase;
 }
 
@@ -433,6 +576,8 @@ export function revisarEconomia({ lectura, calculo, comprension }) {
     const reglas = reglasDe(comprension);
     const totales = lectura?.totales || [];
     const pendientes = [];
+    // Lo que no frena pero importa (Fase 3c): se muestra como observación.
+    const observaciones = [];
     const impuestos = [];
     const usados = new Set();
 
@@ -461,7 +606,12 @@ export function revisarEconomia({ lectura, calculo, comprension }) {
             });
         }
         if (ri.recuperable === 'preguntar' && repartido > 0) {
-            pendientes.push({ tipo: 'recuperable', usuario: true, texto: `Falta saber si tu empresa recupera «${ri.nombre}» como crédito o si es costo.` });
+            // Fase 3c: no frena. El costo de compra se calcula igual (con el
+            // impuesto que se pagó) y se muestra también el de si se recupera.
+            observaciones.push({
+                prioridad: 'importante',
+                texto: `«${ri.nombre}» (${pesos(repartido)}) está en el costo de compra. Si tu empresa lo recupera como crédito, el costo baja: está en la columna «Si lo recuperas».`,
+            });
         }
     }
 
@@ -506,9 +656,16 @@ export function revisarEconomia({ lectura, calculo, comprension }) {
     if (dependen.length) {
         pendientes.push({ tipo: 'concepto', usuario: true, texto: `Falta saber si ${dependen.length === 1 ? 'esto es costo' : 'estos conceptos son costo'} para tu empresa: ${dependen.join(', ')}.` });
     }
+    // Solo frena lo bloqueante (sin eso no se puede calcular el costo de algún
+    // producto). Lo importante queda como observación; lo informativo, en el
+    // detalle. Las sesiones de antes de la Fase 3c traen `critica`.
     for (const x of comprension?.incognitas || []) {
-        if (x?.critica && x?.estado !== 'resuelta') {
+        if (x?.estado === 'resuelta') continue;
+        const prioridad = prioridadDe(x);
+        if (prioridad === 'bloqueante') {
             pendientes.push({ tipo: 'incognita', usuario: x.estado === 'pregunta', texto: `Sin resolver: ${x.concepto}${x.queFalta ? ` — ${x.queFalta}` : ''}` });
+        } else if (prioridad === 'importante') {
+            observaciones.push({ prioridad, texto: `${x.concepto}${x.queFalta ? `: ${x.queFalta}` : ''}` });
         }
     }
     // Solo frenan las preguntas que cambian el costo de esta factura; las que
@@ -525,7 +682,14 @@ export function revisarEconomia({ lectura, calculo, comprension }) {
         : [];
 
     const estado = pendientes.some((p) => p.usuario) ? 'necesita_usuario' : (pendientes.length ? 'revision' : 'ok');
-    return { estado, impuestos, explicado, pendientes, avisos };
+    return { estado, impuestos, explicado, pendientes, avisos, observaciones };
+}
+
+/** Cuánto importa una incógnita para el costo (Fase 3c). */
+export const PRIORIDADES = ['bloqueante', 'importante', 'informativa', 'irrelevante'];
+export function prioridadDe(x) {
+    if (PRIORIDADES.includes(x?.prioridad)) return x.prioridad;
+    return x?.critica ? 'bloqueante' : 'informativa';
 }
 
 /** Los dos resultados juntos, y si el modelo quedó comprendido y validado. */
@@ -852,13 +1016,16 @@ const EN_EL_PIE = {
     neto: 'el NETO (totales.neto)', exento: 'el monto exento', iva: 'el IVA (totales.iva)',
     adicional: 'impuesto adicional (va en impuestosPie y su suma en totales.adicional)', retencion: 'una retención',
     otro_cargo: 'otro cargo', total: 'el TOTAL a pagar (totales.total)', informativo: 'informativo: no es un monto a pagar',
+    vacio: 'va SIN monto en este tipo de factura: no le copies el valor de un recuadro vecino',
 };
 
 export function textoParaLeer(a) {
     const t = [];
     const c = a?.conocimiento || {};
     if (a?.pie?.length) {
-        t.push(`Pie de la factura: ${a.pie.map((x) => `«${x.etiqueta}» es ${EN_EL_PIE[x.clave] || x.clave}`).join('; ')}.`);
+        t.push(`Pie de la factura: ${a.pie.map((x) => (x.clave === 'vacio'
+            ? `«${x.etiqueta}» ${EN_EL_PIE.vacio}`
+            : `«${x.etiqueta}» es ${EN_EL_PIE[x.clave] || x.clave}`)).join('; ')}.`);
     }
     for (const x of c.formato || []) t.push(x);
     for (const x of c.comercial || []) t.push(x);

@@ -57,6 +57,7 @@ import {
 } from '../_lib/modelosFactura.js';
 import { pedidoLectura, pedidoMuestra, usoDe, busquedasDe, queVolverAMirar, pedidoSegundaMirada } from '../_lib/lectorFactura.js';
 import { primerPaso, avanzar, conocidoDe, ARCHIVO } from '../_lib/aprendizajeFactura.js';
+import { apartarFueraDelTotal } from '../../src/lib/costoFactura.js';
 import { rutsDe } from '../_lib/proveedorFactura.js';
 import { cuadrarFactura, corregirCantidades } from '../../src/lib/cuadreFactura.js';
 
@@ -211,7 +212,9 @@ export async function armarPedido(turso, companyId, modo, { imagen, prov, modelo
             : {
                 ...base,
                 etapa: 'comprension',
-                lectura: sesion.lectura,
+                // Fase 3c: una sesión que venía con un recuadro que no entra en el
+                // total (el IVA de $16.116 de la 9181274) se sigue sin él.
+                lectura: sesion.lectura ? apartarFueraDelTotal(sesion.lectura).lectura : sesion.lectura,
                 analisisAnterior: sesion.analisis || null,
                 mensaje: String(sesion.mensaje).trim().slice(0, 2000),
                 tipoMensaje: sesion.tipoMensaje === 'correccion' ? 'correccion' : 'respuesta',

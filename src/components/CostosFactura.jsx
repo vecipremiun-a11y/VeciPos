@@ -6,6 +6,9 @@ import { porQueCuesta } from '../lib/costoFactura';
 // cuenta de cada renglón a la vista: tocando el producto se abre el detalle,
 // paso a paso, y la frase «cuesta esto porque…».
 //
+// Fase 3c: el costo de compra primero (con lo que se pagó, también un impuesto
+// que no se sabe si la empresa recupera); el de si se recupera, en la nota.
+//
 // `calculo`: lo que devuelve calcularCostos (src/lib/costoFactura.js).
 // En el celular la tabla se desplaza a lo ancho; el detalle ocupa todo el ancho.
 
@@ -14,7 +17,7 @@ const CostosFactura = ({ calculo, plata }) => {
     const filas = calculo?.filas || [];
     if (!filas.length) return null;
     const t = calculo.totales;
-    const impuestosCosto = (f) => f.impuestos.filter((x) => x.recuperable === 'no').reduce((s, x) => s + x.monto, 0);
+    const impuestosCosto = (f) => f.impuestos.filter((x) => x.recuperable !== 'si').reduce((s, x) => s + x.monto, 0);
     const conDescuento = filas.some((f) => f.descuento);
     const conCargos = filas.some((f) => f.cargos.length);
 
@@ -31,7 +34,7 @@ const CostosFactura = ({ calculo, plata }) => {
                             <th className="p-2 text-right font-medium">Neto</th>
                             {conCargos && <th className="p-2 text-right font-medium">Cargos</th>}
                             <th className="p-2 text-right font-medium">Impuestos</th>
-                            <th className="p-2 text-right font-medium">Costo total</th>
+                            <th className="p-2 text-right font-medium">Costo de compra</th>
                             <th className="p-2 text-right font-medium">Unidades</th>
                             <th className="p-2 text-right font-medium">Costo unitario</th>
                         </tr>
@@ -64,12 +67,12 @@ const CostosFactura = ({ calculo, plata }) => {
                                         {conCargos && <td className="p-2 text-right whitespace-nowrap">{cargos ? plata(cargos) : '—'}</td>}
                                         <td className="p-2 text-right whitespace-nowrap">
                                             {imp ? plata(imp) : '—'}
-                                            {f.pendientes > 0 && <span className="block text-amber-400">+{plata(f.pendientes)} ?</span>}
+                                            {f.pendientes > 0 && <span className="block text-amber-400">{plata(f.pendientes)} sin saber si se recupera</span>}
                                         </td>
-                                        <td className="p-2 text-right whitespace-nowrap font-medium">{f.costo != null ? plata(f.costo) : '—'}</td>
+                                        <td className="p-2 text-right whitespace-nowrap font-medium">{(f.costoCompra ?? f.costo) != null ? plata(f.costoCompra ?? f.costo) : '—'}</td>
                                         <td className="p-2 text-right whitespace-nowrap">{f.unidades ?? '—'}</td>
                                         <td className="p-2 text-right whitespace-nowrap font-bold">
-                                            {f.costoUnidad != null ? plata(f.costoUnidad) : '—'}
+                                            {(f.costoUnidadCompra ?? f.costoUnidad) != null ? plata(f.costoUnidadCompra ?? f.costoUnidad) : '—'}
                                         </td>
                                     </tr>
                                     {abiertoAca && (
@@ -89,9 +92,9 @@ const CostosFactura = ({ calculo, plata }) => {
                     <tfoot className="bg-[var(--glass-bg)]">
                         <tr>
                             <td className="p-2 font-bold" colSpan={4 + (conDescuento ? 1 : 0) + (conCargos ? 1 : 0)}>
-                                Costo de inventario de la factura
+                                Costo de compra de la factura
                             </td>
-                            <td className="p-2 text-right font-bold whitespace-nowrap" colSpan="2">{plata(t.costo)}</td>
+                            <td className="p-2 text-right font-bold whitespace-nowrap" colSpan="2">{plata(t.costoCompra ?? t.costo)}</td>
                             <td colSpan="2" />
                         </tr>
                     </tfoot>
@@ -100,7 +103,7 @@ const CostosFactura = ({ calculo, plata }) => {
             <p className="text-xs text-[var(--color-text-muted)]">
                 Toca un producto para ver la cuenta completa.
                 {t.recuperables > 0 && ` No suman al costo ${plata(t.recuperables)} de impuestos que se recuperan como crédito.`}
-                {t.pendientes > 0 && ` Falta decidir si ${plata(t.pendientes)} de impuestos son costo.`}
+                {t.pendientes > 0 && ` Incluye ${plata(t.pendientes)} de impuestos que no sé si tu empresa recupera: si los recupera, el costo baja a ${plata(t.costo)}.`}
             </p>
         </div>
     );

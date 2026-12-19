@@ -138,8 +138,11 @@ console.log('1. El motor del costo y las dos validaciones');
     check('sin explicar el impuesto: no se omite, se avisa', sinRegla.economia.pendientes.some((p) => p.tipo === 'sin_explicar' && p.texto.includes('12.363')), json(sinRegla.economia.pendientes));
     check('…y faltan $12.363 en los productos', sinRegla.economia.pendientes.some((p) => p.tipo === 'total'));
     const preguntar = validarFactura({ lectura: LECTURA_ZF, comprension: comprensionZF({ recuperable: 'preguntar' }) });
-    check('si no se sabe si se recupera: necesita a la persona', preguntar.economia.estado === 'necesita_usuario' && !preguntar.validado);
-    check('…y ese impuesto no entra al costo todavía', preguntar.calculo.totales.costo === 83879 && preguntar.calculo.totales.pendientes === 12363);
+    // Fase 3c (Kevin, 19-dic-2026): «no preguntar si se recupera antes de calcular».
+    check('si no se sabe si se recupera: no frena (Fase 3c), queda como observación', preguntar.economia.estado === 'ok' && preguntar.validado
+        && preguntar.economia.observaciones.some((o) => o.prioridad === 'importante'), json(preguntar.economia));
+    check('…el costo de inventario no lo suma todavía', preguntar.calculo.totales.costo === 83879 && preguntar.calculo.totales.pendientes === 12363);
+    check('…y el costo de compra sí: lo que se pagó', preguntar.calculo.totales.costoCompra === 96242, preguntar.calculo.totales.costoCompra);
     // Medido el 18-dic: la IA puso un «concepto» por producto y un aviso por cada uno.
     const porProducto = { ...comprensionZF(), conceptos: ZF.map((z) => ({ nombre: `Costo — ${z[0]}`, valor: z[2], naturaleza: 'precio', esCosto: 'depende' })) };
     check('un «concepto» por producto no llena de avisos', validarFactura({ lectura: LECTURA_ZF, comprension: porProducto }).validado);

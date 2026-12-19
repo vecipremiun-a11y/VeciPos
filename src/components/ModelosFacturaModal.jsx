@@ -544,13 +544,13 @@ const sesionValidada = (s) => {
 const ETAPAS = [
     ['lectura', 'Identificando la estructura', 'Lee el documento entero; con Python endereza la foto y agranda cada número.'],
     ['revision', 'Validando la lectura', 'Vuelve a mirar las cifras que no coinciden con lo impreso.'],
-    ['comprension', 'Investigando y calculando costos', 'Investiga lo que no conoce (SII, Aduanas, fabricantes) y arma el costo de cada producto.'],
-    ['revision_economica', 'Validando el reparto de impuestos', 'Comprueba que cada impuesto repartido dé el total impreso.'],
+    ['comprension', 'Calculando el costo de cada producto', 'Calcula el costo; investiga solo lo que no conoce y cambia el costo.'],
+    ['revision_economica', 'Validando el reparto de impuestos', 'Un impuesto no dio el total impreso: revisa solo eso.'],
 ];
 
 const TEXTO_ESPERA = {
-    aprender: { titulo: 'Luna está estudiando la factura', nota: 'Puede tardar de 5 a 15 minutos: lee, revisa, investiga y calcula sin apuro.' },
-    conversar: { titulo: 'Luna está revisando con tu mensaje', nota: 'Puede tardar de 3 a 10 minutos: vuelve a mirar la factura e investiga.' },
+    aprender: { titulo: 'Luna está estudiando la factura', nota: 'Suele tardar de 5 a 15 minutos: lee la factura, la revisa y calcula. Investiga solo lo que cambia el costo.' },
+    conversar: { titulo: 'Luna está revisando con tu mensaje', nota: 'Suele tardar de 3 a 10 minutos: sigue desde donde quedó.' },
     modelo: { titulo: 'Estudiando la factura de ejemplo', nota: 'Puede tardar unos 3 minutos: la IA lee cada columna, investiga al proveedor y sus impuestos y revisa las cuentas.' },
     corregir: { titulo: 'Corrigiendo el modelo con tu explicación', nota: 'Puede tardar unos 3 minutos: la IA vuelve a mirar la factura.' },
     probar: { titulo: 'Probando el modelo con el lector de facturas', nota: 'Puede tardar uno o dos minutos. No se crea ningún pedido.' },
@@ -591,7 +591,7 @@ const Esperando = ({ modo, segundos, etapa, proveedor }) => {
             <p className="text-sm text-[var(--color-text-muted)] max-w-md">
                 {t.nota}{' '}
                 {sesion
-                    ? `Puedes cerrar esta ventana: al volver a abrir los modelos de ${proveedor}, la sesión sigue donde quedó.`
+                    ? `Deja esta pantalla abierta para que termine antes. Si la cierras o cambias de app, Luna termina el paso en curso y espera: el siguiente empieza cuando vuelvas a abrir los modelos de ${proveedor}.`
                     : 'No cierres esta ventana.'}
             </p>
         </div>
