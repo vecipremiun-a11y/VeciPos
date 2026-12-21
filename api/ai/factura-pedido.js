@@ -42,6 +42,15 @@
 // comprueba contra el pie; lo que no cierra vuelve como duda. Una sesión que se
 // dejó a medias (se cerró la ventana) sigue cuando la pantalla vuelve a
 // preguntar: el tope es por etapa, no por sesión.
+//
+// Fase 3d (19-dic-2026). Kevin, al cargar la 9181274 en Pedidos: entró 1
+// producto de 10, el costo salió «en duda» y tardó 277 s. «Usa lo aprendido en
+// proveedor; acá se centra en encontrar los productos y sacar bien el costo.»
+//   · la lectura tiene tope de Python (lectorFactura.js, PRESUPUESTO_CARGA);
+//   · el emparejador entiende marca y tamaño (marcaTamano.js);
+//   · lo que el catálogo no resuelve solo va a Luna, sin la foto, en una etapa
+//     más ('emparejar', emparejarConLuna.js);
+//   · el costo es el de compra, el mismo de la sesión con Luna.
 
 import { createClient } from '@libsql/client';
 import { randomUUID } from 'node:crypto';
@@ -50,7 +59,8 @@ import { getSession, isCompanyMember } from '../_lib/guard.js';
 import {
     ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, tienePermiso, CUPO_MENSUAL, TOPE_POR_MIN,
 } from '../_lib/aiGuards.js';
-import { supplierOrderFromInvoice } from '../_lib/purchaseActions.js';
+import { supplierOrderFromInvoice, candidatosParaLuna } from '../_lib/purchaseActions.js';
+import { pedidoEmparejar, eleccionesDe, TOPE_RENGLONES } from '../_lib/emparejarConLuna.js';
 import {
     modelosParaLeer, limpiarModelo, claveModelo, propuestaDesdeMuestra, muestraDesdeLectura, rutDeLaMuestra, modelosFacturaActions,
     aprendizajeParaProbar,
@@ -464,7 +474,12 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
         if (r.usage) {
             await registrarConsumo(turso, { companyId, userId: session.uid, kind: primera ? 'foto' : 'sigue', uso: usoDe(r) });
         }
-        if (r.status !== 'completed' && params.primera) {
+        if (params.emparejando) {
+            // Fase 3d: volvió Luna con los productos. Si no terminó, se carga
+            // como antes: lo que no se emparejó queda para la persona.
+            const elecciones = r.status === 'completed' ? eleccionesDe(r.output_text, params.renglonesLuna) : null;
+            salida = await procesar(turso, session, companyId, job, { output_text: params.lectura }, elecciones);
+        } else if (r.status !== 'completed' && params.primera) {
             // La segunda mirada no terminó: vale la primera lectura.
             salida = await procesar(turso, session, companyId, job, { output_text: params.primera });
         } else if (r.status !== 'completed') {
@@ -502,6 +517,20 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
                     args: [nr.id, JSON.stringify({ ...params, revisada: true, cobrada: true, primera: r.output_text }), ahora(), job.id],
                 });
                 return { ...pendiente, etapa: 'revision' };
+            }
+            // Fase 3d: los renglones que el catálogo no resolvió solo, a Luna. Si
+            // no se puede encargar, se carga como antes (no frena la factura).
+            let busqueda = null, nr = null;
+            try {
+                busqueda = await paraEmparejar(turso, session, companyId, job, r.output_text);
+                if (busqueda) nr = await openai.responses.create({ ...busqueda.pedido, background: true });
+            } catch (e) { console.error('[ai/factura-pedido] emparejar', e.message); }
+            if (nr) {
+                await turso.execute({
+                    sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
+                    args: [nr.id, JSON.stringify({ ...params, cobrada: true, emparejando: true, lectura: r.output_text, renglonesLuna: busqueda.renglones }), ahora(), job.id],
+                });
+                return { ...pendiente, etapa: 'emparejar' };
             }
             salida = await procesar(turso, session, companyId, job, r);
         }
@@ -541,7 +570,43 @@ async function segundaMirada(turso, companyId, job, r, params) {
     });
 }
 
-async function procesar(turso, session, companyId, job, r) {
+/**
+ * ¿Quedaron renglones sin producto que Luna pueda buscar? (Fase 3d). Empareja
+ * sin crear nada y, si quedan renglones con candidatos en el catálogo, devuelve
+ * el pedido para Luna y lo que se le pasó (para validar lo que elija). null si
+ * no hay nada que buscar.
+ */
+export async function paraEmparejar(turso, session, companyId, job, texto) {
+    if (job.mode !== 'leer') return null;
+    let leido;
+    try { leido = JSON.parse(texto); } catch { return null; }
+    if (!leido?.lineas?.length) return null;
+    let modelos = [];
+    try { modelos = await modelosParaLeer(turso, companyId); }
+    catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
+    const sim = await supplierOrderFromInvoice(turso, companyId, session, {
+        proveedor: leido.proveedor, rut: leido.rutEmisor || null, lineas: leido.lineas, numeroFactura: leido.numeroFactura,
+        modelos, modeloElegido: leido.modelo || null, totales: leido.totales || null, impuestosPie: leido.impuestosPie || [], simular: true,
+    });
+    const afuera = (sim.sinEmparejar || []).filter((s) => Number(s.cantidad) > 0 && Number(s.costo) > 0).slice(0, TOPE_RENGLONES);
+    const renglones = [];
+    for (const s of afuera) {
+        const candidatos = await candidatosParaLuna(turso, companyId, s.descripcion, s.candidatos || []);
+        if (!candidatos.length) continue;
+        renglones.push({
+            renglon: s.renglon, descripcion: s.descripcion, codigo: s.codigo || null, unidadesPorCaja: s.unidadesPorCaja || null,
+            costoUnidad: s.costoUnidad,
+            sabido: s.sabido || '', duda: s.motivo || '', candidatos,
+        });
+    }
+    if (!renglones.length) return null;
+    return {
+        pedido: pedidoEmparejar({ proveedor: sim.proveedor, renglones }),
+        renglones: renglones.map((x) => ({ renglon: x.renglon, ids: x.candidatos.map((c) => c.id) })),
+    };
+}
+
+async function procesar(turso, session, companyId, job, r, elecciones = null) {
     let leido;
     try { leido = JSON.parse(r.output_text); }
     catch { return { success: false, error: 'No pude leer la factura. Prueba con una foto más nítida.' }; }
@@ -552,7 +617,7 @@ async function procesar(turso, session, companyId, job, r) {
         let modelos = [];
         try { modelos = await modelosParaLeer(turso, companyId); }
         catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
-        return procesarLectura(turso, session, companyId, leido, modelos);
+        return procesarLectura(turso, session, companyId, leido, modelos, elecciones);
     }
     if (job.mode === 'probar') return procesarPrueba(turso, session, companyId, leido, params.modelo);
     return procesarMuestra(turso, companyId, Number(job.supplier_id), leido, busquedasDe(r));
@@ -576,7 +641,21 @@ function cuadreDe(leido, { exenta = false, partes = [] } = {}) {
     });
 }
 
-async function procesarLectura(turso, session, companyId, leido, modelos) {
+/**
+ * Con lo aprendido, el costo que se carga lleva los impuestos de cada producto
+ * y se comprueba contra el pie en costoAprendido: el control «Costo que se carga
+ * (sin IVA)» del cuadre (solo neto y flete) diría otro número. Fase 3d.
+ */
+function sinControlDeCosto(cuadre, conAprendizaje) {
+    if (!cuadre || !conAprendizaje) return cuadre;
+    const controles = (cuadre.controles || []).filter((c) => c.clave !== 'costo');
+    const estado = !controles.length && !cuadre.renglones?.length
+        ? 'sin_datos'
+        : (controles.every((c) => c.ok) && !cuadre.renglones?.length ? 'ok' : 'diferencias');
+    return { ...cuadre, controles, estado };
+}
+
+async function procesarLectura(turso, session, companyId, leido, modelos, elecciones = null) {
     if (!leido?.lineas?.length) {
         return { success: false, error: 'No encontré productos en esa imagen. ¿Es una factura de compra?' };
     }
@@ -605,11 +684,12 @@ async function procesarLectura(turso, session, companyId, leido, modelos) {
         modeloElegido: leido.modelo || null,
         totales: leido.totales || null,
         impuestosPie: leido.impuestosPie || [],
+        elecciones,
     });
-    const cuadre = cuadreDe(leido, {
+    const cuadre = sinControlDeCosto(cuadreDe(leido, {
         exenta: resultado.modeloFactura?.iva === 'exenta',
         partes: resultado.modeloFactura?.costo || [],
-    });
+    }), resultado.modeloFactura?.conAprendizaje);
 
     if (!resultado.success) {
         return {

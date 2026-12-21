@@ -123,6 +123,8 @@ export function reloj(segundos) {
 export function queHace(segundos, modo = 'leer', etapa = null) {
     const s = segundos || 0;
     if (etapa === 'revision') return 'Volviendo a mirar las cifras que no cuadran con las cuentas…';
+    // Fase 3d: Luna busca en el catálogo los productos que no se reconocieron solos.
+    if (etapa === 'emparejar') return 'Buscando en tu catálogo los productos que no se reconocieron solos…';
     if (modo === 'modelo' || modo === 'corregir') {
         if (s < 20) return 'Mirando cómo está armada la factura…';
         if (s < 60) return 'Investigando al proveedor y sus impuestos…';

@@ -156,11 +156,19 @@ export const INSTRUCCIONES_COLUMNAS = [
 
 const USUARIO_LECTURA = 'Leé esta factura.';
 
+// Fase 3d (19-dic-2026): cuánto puede usar Python al cargar. Medido con el
+// pedido #93 (Zona Franca, con modelo aprendido): 43 usos de Python y 277 s,
+// para una factura cuyo formato ya se había estudiado con Luna. Kevin: «ya no
+// debería tardar tanto en entender toda la factura, para eso se cargó en
+// proveedor». La API permite uno más que el tope (medido en la Fase 3c).
+export const PRESUPUESTO_CARGA = { herramientas: 16, tokens: 64_000 };
+
 // Lo que se suma a las instrucciones cuando la IA puede abrir la foto con Python.
 export const INSTRUCCIONES_PYTHON = [
     '',
     'PYTHON: la foto también está en tu contenedor como /mnt/data/factura.jpg. Si está girada, borrosa, impresa con puntos o los números son chicos, girala, recortala y agrandala con Python antes de copiar cada número. Mirá de nuevo cualquier cifra que no distingas bien (3/8, 5/6, 1/7, 0/9). Los totales del pie también: agrandalos y copialos dígito por dígito; no los saques sumando los renglones.',
     'Nunca ajustes un número para que una suma cuadre: si la suma no da, volvé a mirar la foto; si sigue sin dar, copiá lo que ves.',
+    `Tenés hasta ${PRESUPUESTO_CARGA.herramientas} usos de Python: usalos en lo que no se lee bien, no en lo que ya ves claro. Si el modelo de la factura trae «Lo que se sabe de estas facturas», su formato ya se estudió: no lo vuelvas a investigar; copiá cada número de su recuadro.`,
 ].join('\n');
 
 /**
@@ -179,7 +187,11 @@ export function pedidoLectura({ imagen, archivo = null, modelos = [], columnas =
             + (python ? INSTRUCCIONES_PYTHON : '')
             + bloqueDeModelos(modelos, { columnas }),
         ...(columnas ? { reasoning: { effort: ESFUERZO_LECTURA } } : {}),
-        ...(python ? { tools: [{ type: 'code_interpreter', container: { type: 'auto', file_ids: [archivo] } }] } : {}),
+        ...(python ? {
+            tools: [{ type: 'code_interpreter', container: { type: 'auto', file_ids: [archivo] } }],
+            max_tool_calls: PRESUPUESTO_CARGA.herramientas,
+            max_output_tokens: PRESUPUESTO_CARGA.tokens,
+        } : {}),
         input: [{
             role: 'user',
             content: [

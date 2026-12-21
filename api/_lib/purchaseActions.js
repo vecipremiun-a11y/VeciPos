@@ -12,6 +12,7 @@ import { tienePermiso } from './aiGuards.js';
 import { resolverModelo, bultoSegunModelo } from './modelosFactura.js';
 import { costoDelRenglon, unidadesDelEmpaque, corregirCantidades } from '../../src/lib/cuadreFactura.js';
 import { costosConAprendizaje, dudasPorRenglon } from '../../src/lib/costoFactura.js';
+import { porMarcaYTamano, palabrasClave, tamanosDeFactura, tamanoDeCatalogo } from './marcaTamano.js';
 import { tasaExtra } from '../../src/lib/impuestosProducto.js';
 
 const nowIso = () => new Date().toISOString();
@@ -890,12 +891,19 @@ async function invoicePayPartial(turso, companyId, session, { id, newPaid, isPai
 //
 // Lo que NO se pudo emparejar no se inventa ni se descarta en silencio: vuelve
 // en `sinEmparejar` para que el asistente lo diga y la persona decida.
+// Palabras de envase que las facturas escriben y el catálogo no. Fase 3d: con
+// «PET» en el puntaje, «SPRITE PET 1.5 LT» proponía «Pet Nature Shampoo» (y
+// LIKE '%pet%' calza también con «Carpeta» o «Pétalos»).
+const RUIDO = new Set(['pet', 'pzas', 'pza', 'pzs', 'piezas', 'unid', 'unds', 'und', 'uni']);
+
 function palabrasDe(texto) {
     return String(texto || '')
         .toLowerCase()
+        // «1.500 CC» es 1500, no «1» y «500» (que calzaba con «Shampoo 500ml»).
+        .replace(/(\d)\.(\d{3})(?!\d)/g, '$1$2')
         .replace(/[^a-z0-9áéíóúñ\s]/gi, ' ')
         .split(/\s+/)
-        .filter(p => p.length >= 3)
+        .filter(p => p.length >= 3 && !RUIDO.has(p))
         .slice(0, 8);
 }
 
@@ -1005,23 +1013,23 @@ async function buscarProducto(turso, companyId, descripcion, codigo = null, supp
     }
 
     const palabras = palabrasDe(quitarTildes(descripcion));
-    if (!palabras.length) return null;
     const campo = SIN_TILDES('name');
-    const puntaje = palabras.map(() => `(CASE WHEN ${campo} LIKE ? THEN 1 ELSE 0 END)`).join(' + ');
-    const alguna = palabras.map(() => `${campo} LIKE ?`).join(' OR ');
-    const comodines = palabras.map(p => `%${p}%`);
-    const r = await turso.execute({
-        // Se traen más filas que las 4 que se muestran: el nombre exacto puede
-        // no quedar primero por puntaje —le pasó a "Detodito II 64g", que
-        // empataba con "Detodito I 64g"— y hay que poder encontrarlo abajo.
-        sql: `SELECT id, name, sku, cost, tax_rate, units_per_box, ${puntaje} AS coincidencias
-              FROM products
-              WHERE company_id = ? AND (${alguna})
-              ORDER BY coincidencias DESC, LENGTH(name) ASC LIMIT 10`,
-        args: [...comodines, companyId, ...comodines],
-    });
-    const mejor = r.rows[0];
-    if (!mejor) return null;
+    let r = { rows: [] };
+    if (palabras.length) {
+        const puntaje = palabras.map(() => `(CASE WHEN ${campo} LIKE ? THEN 1 ELSE 0 END)`).join(' + ');
+        const alguna = palabras.map(() => `${campo} LIKE ?`).join(' OR ');
+        const comodines = palabras.map(p => `%${p}%`);
+        r = await turso.execute({
+            // Se traen más filas que las 4 que se muestran: el nombre exacto puede
+            // no quedar primero por puntaje —le pasó a "Detodito II 64g", que
+            // empataba con "Detodito I 64g"— y hay que poder encontrarlo abajo.
+            sql: `SELECT id, name, sku, cost, tax_rate, units_per_box, ${puntaje} AS coincidencias
+                  FROM products
+                  WHERE company_id = ? AND (${alguna})
+                  ORDER BY coincidencias DESC, LENGTH(name) ASC LIMIT 10`,
+            args: [...comodines, companyId, ...comodines],
+        });
+    }
 
     // ── 3: el nombre igual, sin importar cómo esté escrito ───────────────
     //
@@ -1053,6 +1061,18 @@ async function buscarProducto(turso, companyId, descripcion, codigo = null, supp
     if (conFormato.length === 1) {
         return { ...conFormato[0], exacto: true, alternativas: [] };
     }
+
+    // ── 3c: la marca y el tamaño (Fase 3d) ───────────────────────────────
+    //
+    // «FANTA PET 591 FSUG (6X591)» es «Fanta 591ml»: la misma marca, el mismo
+    // tamaño, y el nombre del catálogo entero dentro del renglón. Ver
+    // marcaTamano.js. Si dos del mismo tamaño se distinguen por algo que la
+    // factura no dice (desechable o no), se pregunta con esos dos.
+    const mt = await porMarcaYTamanoEnCatalogo(turso, companyId, descripcion);
+    if (mt) return mt;
+
+    const mejor = r.rows[0];
+    if (!mejor) return null;
 
     // Con una sola palabra en común el riesgo de emparejar mal es alto ("huevo"
     // matchea con el chocolate). Se exige la mitad de las palabras, y al menos
@@ -1088,6 +1108,91 @@ async function buscarProducto(turso, companyId, descripcion, codigo = null, supp
     }
 
     return { ...mejor, alternativas: r.rows.slice(1).map(x => x.name) };
+}
+
+// Los productos de la marca del renglón: los que tienen alguna de sus tres
+// primeras palabras, primero los que tienen más. Solo id y nombre: el resto de
+// las columnas va después de la foto y leerlas en 200 filas tarda (ver
+// reference_products_foto_lenta); se piden aparte para los pocos que sirven.
+async function productosDeLaMarca(turso, companyId, descripcion) {
+    const marca = palabrasClave(descripcion).filter((w) => w.length >= 3).slice(0, 3);
+    if (!marca.length) return [];
+    const campo = SIN_TILDES('name');
+    const cond = marca.map(() => `${campo} LIKE ?`);
+    const comodines = marca.map((w) => `%${w}%`);
+    const r = await turso.execute({
+        sql: `SELECT id, name FROM products
+              WHERE company_id = ? AND (${cond.join(' OR ')})
+              ORDER BY ${cond.map((c) => `(CASE WHEN ${c} THEN 1 ELSE 0 END)`).join(' + ')} DESC, LENGTH(name) ASC
+              LIMIT 200`,
+        args: [companyId, ...comodines, ...comodines],
+    });
+    return r.rows.map((f) => ({ id: Number(f.id), name: f.name }));
+}
+
+async function fichasDe(turso, companyId, ids) {
+    if (!ids.length) return [];
+    const r = await turso.execute({
+        sql: `SELECT id, name, sku, cost, tax_rate, units_per_box FROM products WHERE company_id = ? AND id IN (${ids.map(() => '?').join(', ')})`,
+        args: [companyId, ...ids],
+    });
+    const por = new Map(r.rows.map((f) => [Number(f.id), f]));
+    return ids.map((id) => por.get(Number(id))).filter(Boolean);
+}
+
+/** De esos productos, los que ya suman sus impuestos en la ficha («Otros impuestos», 0037). */
+async function sumanImpuestoEnFicha(turso, companyId, ids) {
+    if (!ids.length) return new Set();
+    try {
+        const r = await turso.execute({
+            sql: `SELECT id, extra_taxes FROM products WHERE company_id = ? AND id IN (${ids.map(() => '?').join(', ')})`,
+            args: [companyId, ...ids],
+        });
+        return new Set(r.rows.filter((f) => tasaExtra(f.extra_taxes) > 0).map((f) => Number(f.id)));
+    } catch { return new Set(); }   // sin la columna, nadie los suma en la ficha
+}
+
+const comoCandidato = (x) => ({ id: Number(x.id), name: x.name, sku: x.sku || '', taxRate: Number(x.tax_rate) || 0, cost: Number(x.cost) || 0 });
+
+/** El paso «marca y tamaño» de buscarProducto, contra el catálogo. null si no decide nada. */
+async function porMarcaYTamanoEnCatalogo(turso, companyId, descripcion) {
+    if (!tamanosDeFactura(descripcion).size) return null;
+    const filas = await productosDeLaMarca(turso, companyId, descripcion);
+    const mt = porMarcaYTamano(descripcion, filas);
+    if (!mt) return null;
+    if (mt.producto) {
+        const [f] = await fichasDe(turso, companyId, [mt.producto.id]);
+        return f ? { ...f, porTamano: true, alternativas: [] } : null;
+    }
+    const fichas = await fichasDe(turso, companyId, mt.candidatos.map((c) => c.id));
+    // Lo que los separa, para decirlo: «Desechable».
+    const dePalabras = fichas.map((f) => new Set(palabrasClave(f.name)));
+    const distintas = [...new Set(dePalabras.flatMap((s) => [...s]))].filter((w) => !dePalabras.every((s) => s.has(w)));
+    return {
+        ambiguo: true,
+        motivo: distintas.length
+            ? `hay ${fichas.length} del mismo tamaño y la factura no dice si es «${distintas.join('» o «')}»; elige cuál`
+            : `hay ${fichas.length} productos iguales en el catálogo; elige cuál`,
+        candidatos: fichas.map(comoCandidato),
+    };
+}
+
+/**
+ * Los productos del catálogo que Luna puede mirar para un renglón que quedó
+ * afuera (Fase 3d): los de la marca, primero los del mismo tamaño. Hasta 12.
+ */
+export async function candidatosParaLuna(turso, companyId, descripcion, ya = []) {
+    const filas = await productosDeLaMarca(turso, companyId, descripcion);
+    const tamanos = tamanosDeFactura(descripcion);
+    const enFactura = new Set(palabrasClave(descripcion));
+    const nota = (f) => {
+        const t = tamanoDeCatalogo(f.name);
+        const comunes = palabrasClave(f.name).filter((w) => enFactura.has(w)).length;
+        return (t != null && tamanos.has(t) ? 100 : 0) + comunes;
+    };
+    const ordenados = filas.filter((f) => nota(f) > 0).sort((a, b) => nota(b) - nota(a));
+    const ids = [...new Set([...ya.map((c) => Number(c.id)), ...ordenados.map((f) => f.id)])].slice(0, 12);
+    return (await fichasDe(turso, companyId, ids)).map(comoCandidato);
 }
 
 /**
@@ -1169,6 +1274,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     // Fase 3b: los totales del pie, para repartir y comprobar los impuestos con
     // lo que el modelo aprendió con Luna.
     totales = null, impuestosPie = [],
+    // Fase 3d: lo que eligió Luna para los renglones que el catálogo no
+    // resolvió solo (Map renglón → { productId, seguro, motivo }; ver
+    // emparejarConLuna.js). Sin esto, todo como antes.
+    elecciones = null,
 }) {
     if (!Array.isArray(lineas) || lineas.length === 0) {
         return { success: false, error: 'La factura no trae renglones' };
@@ -1238,11 +1347,13 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         // impresos; la IA solo los copió. Y si la cantidad viene como
         // cajas/sueltas («1/3»), las sueltas se suman al pasar a unidades.
         const fila = aprendido?.filas[k];
+        // Fase 3d: el costo de compra, el mismo que mostró la sesión con Luna:
+        // lleva también el impuesto que falta saber si la empresa recupera.
         const totalModelo = fila?.costo != null
-            ? fila.costo
+            ? (fila.costoCompra ?? fila.costo)
             : (modelo?.costParts?.length ? costoDelRenglon(l, modelo.costParts) : null);
         const impuestoEnCosto = fila?.costo != null
-            ? fila.noRecuperables
+            ? Math.round(((fila.noRecuperables || 0) + (fila.pendientes || 0)) * 100) / 100
             : (totalModelo != null && modelo.costParts.includes('adicional') ? Math.max(0, Number(l.adicional) || 0) : 0);
         const dudaCosto = dudaDe(renglon);
         const cajaAprendida = aprendido?.renglones[k]?.conocido ? aprendido.renglones[k].unidadesPorCaja : null;
@@ -1287,14 +1398,77 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             sinEmparejar.push({ renglon, descripcion: l.descripcion, motivo: 'sin cantidad o sin costo' });
             continue;
         }
-        const p = await buscarProducto(turso, companyId, l.descripcion, l.codigo, supplierId);
+        let p = await buscarProducto(turso, companyId, l.descripcion, l.codigo, supplierId);
         if (p?.aliasSinProveedor && quien.por === 'rut') adoptar.add(p.aliasSinProveedor);
+        // Fase 3d: lo que Luna identificó para un renglón que el catálogo no
+        // resolvió solo. Si está segura, entra marcado «Luna»; si no, queda
+        // afuera con su sugerencia primero.
+        const luna = (!p || p.ambiguo) && elecciones?.get ? elecciones.get(renglon) : null;
+        if (luna?.seguro) {
+            const [f] = await fichasDe(turso, companyId, [luna.productId]);
+            if (f) p = { ...f, luna: true, motivoLuna: luna.motivo, alternativas: [] };
+        }
+        // ¿Cuántas unidades trae el bulto si el renglón es ESTE producto? La misma
+        // regla para lo que se empareja solo y para lo que se elige a mano.
+        const bultoDe = (x) => (sueltas > 0 ? null : bultoSegunModelo(detectarBulto({
+            costoLinea: costo,
+            costoCatalogo: x.cost,
+            unitsPerBox: x.units_per_box,
+            empaque: l.empaque || l.descripcion,
+        }), x, costo, modelo?.quantityUnit, l.empaque, l.descripcion, cajaAprendida));
+        const cajaConSueltas = (x) => (Number(x.units_per_box) >= 2 ? Number(x.units_per_box)
+            : (unidadesDelEmpaque(l.empaque) || unidadesDelEmpaque(l.descripcion)));
+        const totalRenglon = totalModelo ?? costo * cantidad;
+        // Cómo entraría ese producto si la persona lo elige: «1/3» son 9 unidades,
+        // «0/3» son 3 (ya vienen en unidades), un pack de 6 son 6. Y sin el
+        // impuesto si su ficha ya lo suma (`yaLoSuma`), para no contarlo dos veces.
+        const comoEntra = (x, yaLoSuma) => {
+            const n = sueltas > 0
+                ? (soloSueltas ? null : cajaConSueltas(x))
+                : (() => { const b = bultoDe(x); return b?.seguro ? b.unidades : null; })();
+            const q = n ? Math.round((cantidad * n + sueltas) * 1000) / 1000 : cantidad;
+            const impuesto = yaLoSuma ? 0 : impuestoEnCosto;
+            const total = totalRenglon - (yaLoSuma ? impuestoEnCosto : 0);
+            return { cantidad: q, costo: Math.round((total / q) * 100) / 100, impuestoEnCosto: impuesto };
+        };
+        // La caja aprendida, solo si este renglón cuenta cajas.
+        const cajaDelRenglon = cajaAprendida >= 2 && modelo?.quantityUnit !== 'unidades' && !soloSueltas ? cajaAprendida : null;
+        // Lo que necesita la pantalla para engancharlo a mano: cómo entraría cada
+        // candidato y lo que sugiere Luna.
+        const paraEnganchar = async (candidatos = []) => {
+            let lista = candidatos;
+            if (luna && !lista.some((c) => Number(c.id) === luna.productId)) {
+                const [f] = await fichasDe(turso, companyId, [luna.productId]);
+                if (f) lista = [comoCandidato(f), ...lista];
+            }
+            if (luna) lista = [...lista].sort((a, b) => (Number(b.id) === luna.productId) - (Number(a.id) === luna.productId));
+            const idsLista = lista.map((c) => Number(c.id));
+            const fichas = new Map((await fichasDe(turso, companyId, idsLista)).map((f) => [Number(f.id), f]));
+            const suman = impuestoEnCosto > 0 ? await sumanImpuestoEnFicha(turso, companyId, idsLista) : new Set();
+            return {
+                ...(lista.length ? {
+                    candidatos: lista.map((c) => {
+                        const f = fichas.get(Number(c.id));
+                        return {
+                            ...c,
+                            ...(f ? { entra: comoEntra(f, suman.has(Number(c.id))) } : {}),
+                            ...(luna && Number(c.id) === luna.productId ? { sugerido: true } : {}),
+                        };
+                    }),
+                } : {}),
+                ...(luna ? { motivoLuna: luna.motivo } : {}),
+                ...(cajaDelRenglon ? { unidadesPorCaja: cajaDelRenglon } : {}),
+                costoUnidad: Math.round((totalRenglon / (cajaDelRenglon ? cantidad * cajaDelRenglon + sueltas : cantidad)) * 100) / 100,
+                ...(aprendido?.renglones[k]?.sabido ? { sabido: aprendido.renglones[k].sabido } : {}),
+            };
+        };
         if (!p) {
             sinEmparejar.push({
                 renglon, descripcion: l.descripcion, cantidad, costo,
                 codigo: l.codigo || null,
                 iva: exenta ? 0 : (l.iva != null ? Number(l.iva) : null),
-                motivo: 'no está en el catálogo',
+                motivo: luna ? 'Luna cree que es este, pero no está segura; confírmalo' : 'no está en el catálogo',
+                ...(await paraEnganchar([])),
                 ...(dudaCosto ? { dudaCosto } : {}),
                 ...(impuestoEnCosto > 0 ? { impuestoEnCosto } : {}),
             });
@@ -1308,8 +1482,8 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
                 // desde la pantalla, el costo con impuesto tiene que salir del
                 // que traía la factura, no del que el producto tenga en su ficha.
                 iva: exenta ? 0 : (l.iva != null ? Number(l.iva) : null),
-                motivo: p.motivo || 'hay varios productos que le calzan igual; elegí vos cuál',
-                candidatos: p.candidatos,
+                motivo: p.motivo || 'hay varios productos que le calzan igual; elige cuál',
+                ...(await paraEnganchar(p.candidatos)),
                 ...(dudaCosto ? { dudaCosto } : {}),
                 ...(impuestoEnCosto > 0 ? { impuestoEnCosto } : {}),
             });
@@ -1322,19 +1496,12 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         let unidadesPorCaja = null;
         // El modelo de la factura, si dice en qué viene la cantidad, es una
         // pista más (ver bultoSegunModelo).
-        const bulto = sueltas > 0 ? null : bultoSegunModelo(detectarBulto({
-            costoLinea: costo,
-            costoCatalogo: p.cost,
-            unitsPerBox: p.units_per_box,
-            empaque: l.empaque || l.descripcion,
-        }), p, costo, modelo?.quantityUnit, l.empaque, l.descripcion, cajaAprendida);
+        const bulto = bultoDe(p);
         if (sueltas > 0 && !soloSueltas) {
             // «1/3»: una caja y tres sueltas. Todo pasa a unidades con la caja
             // guardada del producto, o con la que dice el renglón («X06»).
-            const n = Number(p.units_per_box) >= 2 ? Number(p.units_per_box)
-                : (unidadesDelEmpaque(l.empaque) || unidadesDelEmpaque(l.descripcion));
+            const n = cajaConSueltas(p);
             if (n) {
-                const totalRenglon = totalModelo ?? costo * cantidad;
                 unidadesPorCaja = n;
                 cantidadFinal = Math.round((cantidad * n + sueltas) * 1000) / 1000;
                 costoFinal = Math.round((totalRenglon / cantidadFinal) * 100) / 100;
@@ -1415,12 +1582,17 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             // Cómo se resolvió: por lo aprendido, por nombre igual, o por
             // puntaje. Se muestra en el resumen para que se note cuándo la
             // memoria empezó a trabajar sola.
-            comoSeEmparejo: p.aprendido ? `aprendido por ${p.aprendido}` : (p.exacto ? 'nombre igual' : 'parecido'),
+            comoSeEmparejo: p.luna ? 'Luna' : p.aprendido ? `aprendido por ${p.aprendido}` : (p.exacto ? 'nombre igual' : (p.porTamano ? 'marca y tamaño' : 'parecido')),
+            ...(p.motivoLuna ? { motivoLuna: p.motivoLuna } : {}),
             // Fase 3b: los impuestos que entraron al costo, con su tasa, y lo que
             // hay que revisar antes de pasarlo a compra.
-            ...(fila?.impuestos?.some((x) => x.recuperable === 'no') ? {
-                impuestosEnCosto: fila.impuestos.filter((x) => x.recuperable === 'no')
-                    .map((x) => ({ nombre: x.nombre, tasa: x.tasa, monto: x.monto, ...(/^deducida/.test(x.motivo) ? { deducida: true } : {}) })),
+            ...(fila?.impuestos?.some((x) => x.recuperable === 'no' || x.recuperable === 'preguntar') ? {
+                impuestosEnCosto: fila.impuestos.filter((x) => x.recuperable === 'no' || x.recuperable === 'preguntar')
+                    .map((x) => ({
+                        nombre: x.nombre, tasa: x.tasa, monto: x.monto,
+                        ...(/^deducida/.test(x.motivo) ? { deducida: true } : {}),
+                        ...(x.recuperable === 'preguntar' ? { porConfirmar: true } : {}),
+                    })),
             } : {}),
             ...(dudaCosto ? { dudaCosto } : {}),
         });
@@ -1496,6 +1668,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         cajas: i.cajas, unidadesPorCaja: i.unidadesPorCaja,
         ...(i.impuestosEnCosto ? { impuestos: i.impuestosEnCosto } : {}),
         ...(i.dudaCosto ? { dudaCosto: i.dudaCosto } : {}),
+        ...(i.motivoLuna ? { motivoLuna: i.motivoLuna } : {}),
     }));
     const total = items.reduce((s, i) => s + i.total, 0);
     // El neto se calcula aparte solo para poder compararlo contra el neto

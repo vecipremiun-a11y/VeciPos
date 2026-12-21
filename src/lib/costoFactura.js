@@ -868,6 +868,9 @@ export function costosConAprendizaje({ lineas = [], totales = null, impuestosPie
             ...(hallado?.como === 'parecido' ? { aprendidoComo: p.descripcion, parecido: hallado.parecido } : {}),
             unidadMedida: p?.unidadMedida || null,
             unidadesPorCaja: valor(p?.unidadesPorCaja) >= 1 ? valor(p.unidadesPorCaja) : null,
+            // Fase 3d: lo que se supo del producto en la sesión («Fanta regular:
+            // 12 g de azúcar por 100 ml»), para que Luna lo reconozca en el catálogo.
+            ...(p ? { sabido: [...new Set((p.impuestos || []).map((x) => String(x?.motivo || '').trim()).filter(Boolean))].join(' ').slice(0, 300) } : {}),
             impuestos,
         };
     });
@@ -975,9 +978,14 @@ export function costosConAprendizaje({ lineas = [], totales = null, impuestosPie
         if (!pendientes.length) continue;
         duda(n.renglon, `«${n.descripcion}» no estaba en la factura de ejemplo: no sé qué tasa de ${pendientes.map((r) => r.nombre).join(' y ')} paga. Su costo entró sin ese impuesto.`);
     }
+    // Fase 3d (Kevin, 19-dic-2026: «sacar bien el costo según lo aprendido»): el
+    // impuesto que falta saber si la empresa recupera va en el costo de compra,
+    // igual que en la sesión con Luna, y se avisa cuánto baja si se recupera. Ya
+    // no es una duda: el costo de compra es ese.
     for (const ri of reglas().impuestos) {
-        if (ri.recuperable === 'preguntar' && repartidoDe([ri.clave]) > 0) {
-            duda(null, `Falta saber si tu empresa recupera «${ri.nombre}» como crédito: no se sumó al costo.`);
+        const monto = ri.recuperable === 'preguntar' ? repartidoDe([ri.clave]) : 0;
+        if (monto > 0) {
+            avisos.push(`«${ri.nombre}» (${pesos(monto)}) va en el costo de compra, como en el modelo. Si tu empresa lo recupera como crédito, el costo de la factura baja a ${pesos(calculo.totales.costo)}.`);
         }
     }
 
