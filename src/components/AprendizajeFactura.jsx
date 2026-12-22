@@ -1,12 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import {
-    BadgeCheck, AlertTriangle, MessageSquareText, Search, Building2, Landmark, Microscope, Send, Pencil,
+    BadgeCheck, AlertTriangle, MessageSquareText, Search, Columns3, ReceiptText, Building2, Landmark, Microscope, Send, Pencil,
     Calculator, ShieldCheck, ExternalLink, CircleHelp, ListChecks, Camera, ChevronDown, ChevronRight,
 } from 'lucide-react';
 import {
-    validarFactura, calcularCostos, reglasDe, revisarDocumento, totalDe, porQueCuesta, prioridadDe, NOMBRE_CONTROL,
+    validarFactura, calcularCostos, reglasDe, revisarDocumento, totalDe, porQueCuesta, prioridadDe, columnasDeLaSesion, NOMBRE_CONTROL,
 } from '../lib/costoFactura';
+import { reconstruirFactura, claveDePie } from '../lib/columnasFactura';
 import CostosFactura from './CostosFactura';
+import FacturaReconstruida from './FacturaReconstruida';
+import EstructuraFactura from './EstructuraFactura';
 
 // La sesión de aprendizaje de una factura de ejemplo (Facturas Fase 3a).
 //
@@ -20,6 +23,10 @@ import CostosFactura from './CostosFactura';
 // una pregunta. Lo detallado (cálculo completo y las dos validaciones,
 // impuestos, fuentes, cómo se identificó cada producto, evidencia de lectura,
 // lo tributario, lo que se guarda) queda en apartados plegados.
+//
+// Fase 3e, 21-dic-2026: la factura reconstruida con las columnas de ese
+// proveedor y su estructura: qué función cumple cada columna y cada recuadro,
+// también los que hoy van vacíos.
 //
 // Las cuentas se rehacen acá mismo con el mismo motor del servidor
 // (src/lib/costoFactura.js): si la persona corrige un número a mano, las dos
@@ -118,6 +125,28 @@ const AprendizajeFactura = ({ sesion, plata, onCambiarLectura, onConversar, hayF
         ...(v.economia.observaciones || []).map((o) => o.texto),
         ...(v.economia.avisos || []),
     ].filter(Boolean))], [lectura, comprension, v]);
+    // La factura tal cual y su estructura (la misma que se guarda en el modelo).
+    const columnas = useMemo(() => columnasDeLaSesion({ lectura, comprension }), [lectura, comprension]);
+    const factura = useMemo(() => reconstruirFactura({
+        columnas: columnas.map(({ vacia: _v, ...c }) => c),
+        renglones: lectura.renglones,
+        pie: [
+            ...(lectura.totales || []).filter((t) => !t.apartado).map((t) => ({ etiqueta: t.etiqueta, valor: t.valor, clave: t.clave })),
+            ...(lectura.vacios || []).map((e) => ({ etiqueta: e, texto: '', clave: claveDePie(e) })),
+        ],
+    }), [columnas, lectura]);
+    const estructura = useMemo(() => {
+        const dicho = new Map((comprension.pie || []).map((x) => [x.etiqueta, x]));
+        const recuadro = (etiqueta, clave, vacio) => ({
+            etiqueta, clave: vacio ? (dicho.get(etiqueta)?.clave || claveDePie(etiqueta)) : clave, explicacion: dicho.get(etiqueta)?.explicacion, ...(vacio ? { vacio } : {}),
+        });
+        const leyoBien = v.documento.estado === 'ok' || v.documento.estado === 'redondeo';
+        return {
+            columnas: columnas.map((c) => ({ ...c, estado: c.campo === 'desconocida' ? 'detectada' : c.campo === 'cargo' && c.enCosto === 'depende' ? 'pendiente' : c.conDatos && leyoBien ? 'verificada' : (c.fuente ? 'investigada' : 'interpretada') })),
+            pie: [...(lectura.totales || []).map((t) => recuadro(t.etiqueta, t.clave, Boolean(t.apartado))), ...(lectura.vacios || []).map((e) => recuadro(e, null, true))],
+            encabezado: lectura.encabezado || [],
+        };
+    }, [columnas, lectura, comprension, v]);
     const estado = estadoDeSesion(v);
     const Icono = estado.icono;
     const doc = lectura.documento || {};
@@ -152,6 +181,11 @@ const AprendizajeFactura = ({ sesion, plata, onCambiarLectura, onConversar, hayF
                 {comprension.mensaje && <p className="text-sm text-[var(--color-text)] whitespace-pre-wrap break-words">{comprension.mensaje}</p>}
             </Seccion>
 
+            {/* La factura, con cada número en su columna */}
+            <Seccion titulo="Así quedó la factura" icono={ReceiptText}>
+                <FacturaReconstruida factura={factura} plata={plata} conFuncion={false} />
+            </Seccion>
+
             {/* 2 · Comprobación */}
             <Comprobacion v={v} lectura={lectura} plata={plata} />
 
@@ -166,6 +200,14 @@ const AprendizajeFactura = ({ sesion, plata, onCambiarLectura, onConversar, hayF
                     <p className="text-sm text-[var(--color-text)] break-words">{comprension.costo.explicacion}</p>
                 </Seccion>
             )}
+
+            {/* La estructura: lo que se aprende para todas las facturas de este tipo */}
+            <Seccion titulo="Estructura de la factura" icono={Columns3}>
+                <p className="text-xs text-[var(--color-text-muted)]">
+                    Todas sus columnas quedan en el modelo, también las que hoy vienen vacías. Si alguna está mal entendida, díselo a Luna más abajo.
+                </p>
+                <EstructuraFactura aprendizaje={estructura} />
+            </Seccion>
 
             {/* 5 · Observaciones */}
             {observaciones.length > 0 && (
@@ -772,12 +814,14 @@ const EditorLectura = ({ lectura, onCambiar }) => {
     const conDesc = renglones.some((r) => r.descuentoPct != null);
     const conFlete = renglones.some((r) => r.flete != null);
     const conIva = renglones.some((r) => r.ivaMonto != null);
-    const conAdic = renglones.some((r) => r.adicional != null);
+    // La columna del impuesto adicional también si hoy viene vacía: pudo pasarse por alto un monto.
+    const conAdic = renglones.some((r) => r.adicional != null) || columnasDeLaSesion({ lectura }).some((c) => c.campo === 'adicional');
     const cambiar = (i, campo, valor) => onCambiar({
         ...lectura,
         renglones: renglones.map((r, k) => {
             if (k !== i) return r;
-            const nuevo = { ...r, [campo]: valor };
+            const { celdas: _celdas, ...sinCeldas } = r;    // el número corregido manda sobre la celda leída
+            const nuevo = { ...sinCeldas, [campo]: valor };
             if (campo === 'neto' || campo === 'cantidad') {
                 nuevo.totalLinea = nuevo.neto ?? 0;
                 nuevo.costo = nuevo.neto != null && nuevo.cantidad > 0 ? nuevo.neto / nuevo.cantidad : 0;

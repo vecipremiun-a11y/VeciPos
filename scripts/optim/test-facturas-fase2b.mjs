@@ -57,6 +57,8 @@ const RUT_OTRO = rut(76555444);
 async function base(hasta = '9999') {
     const dir = mkdtempSync(join(tmpdir(), 'fase2b-'));
     const db = createClient({ url: `file:${join(dir, 't.db').split(String.fromCharCode(92)).join('/')}` });
+    // Base descartable: sin esperar al disco en cada sentencia (diez veces más rápido).
+    await db.execute('PRAGMA synchronous=OFF');
     for (const f of readdirSync('migrations').filter((x) => /^\d{4}_.*\.sql$/.test(x) && x < hasta).sort()) {
         for (const s of readFileSync(join('migrations', f), 'utf8').replace(/--[^\n]*/g, '').split(/;\s*(?:\n|$)/).map((x) => x.trim()).filter(Boolean)) {
             try { await db.execute(s); } catch (e) { if (!/duplicate column|already exists/i.test(e.message)) throw e; }

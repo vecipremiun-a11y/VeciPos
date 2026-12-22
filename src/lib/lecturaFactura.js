@@ -125,6 +125,8 @@ export function queHace(segundos, modo = 'leer', etapa = null) {
     if (etapa === 'revision') return 'Volviendo a mirar las cifras que no cuadran con las cuentas…';
     // Fase 3d: Luna busca en el catálogo los productos que no se reconocieron solos.
     if (etapa === 'emparejar') return 'Buscando en tu catálogo los productos que no se reconocieron solos…';
+    // Fase 3e: una columna que no estaba en el modelo del proveedor.
+    if (etapa === 'columnas') return 'Averiguando qué es una columna nueva de esta factura…';
     if (modo === 'modelo' || modo === 'corregir') {
         if (s < 20) return 'Mirando cómo está armada la factura…';
         if (s < 60) return 'Investigando al proveedor y sus impuestos…';

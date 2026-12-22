@@ -7,6 +7,7 @@ import { usePermissions } from '../hooks/usePermissions';
 import AsyncButton from '../components/AsyncButton';
 import { toast } from '../lib/toast';
 import { reportCall } from '../lib/dataApi';
+import { paraLaCompra, totalesDeCompra } from '../lib/pedidoFactura';
 import { formatCurrency } from '../utils/formatCurrency';
 import { aInputLocal, deInputLocal, finDelDia, resumenOferta } from '../lib/ofertas';
 import SaleDe from '../components/finance/SaleDe';
@@ -306,7 +307,8 @@ const Purchases = () => {
         try { datos = JSON.parse(raw); } catch { return; }
         if (!datos?.items?.length) return;
 
-        setInvoiceData(prev => ({ ...prev, supplierId: String(datos.supplierId ?? '') }));
+        // Con el número de la factura de la que nació el pedido, si vino de una foto.
+        setInvoiceData(prev => ({ ...prev, supplierId: String(datos.supplierId ?? ''), ...(datos.invoiceNumber ? { invoiceNumber: String(datos.invoiceNumber) } : {}) }));
         setDesdePedido({ orderId: datos.orderId, supplierName: datos.supplierName });
 
         // El pedido guarda el costo con el que se pidió pero no el precio de
@@ -345,6 +347,9 @@ const Purchases = () => {
                     // Facturas Fase 3b: el costo de ese renglón quedó con duda al
                     // leer la factura. Editar el producto la saca.
                     ...(i.dudaCosto ? { dudaCosto: String(i.dudaCosto) } : {}),
+                    // Fase 3e: el impuesto adicional que va dentro del costo (no lleva
+                    // IVA) y lo que se paga aparte, para que el total sea el de la factura.
+                    ...paraLaCompra(i),
                 };
             }));
             if (falloPrecios) {
@@ -548,6 +553,10 @@ const Purchases = () => {
             expiryDate: entryForm.expiryDate || null,
             batchNumber: entryForm.batchNumber || null,
             codigoProveedor: (entryForm.codigoProveedor || '').trim() || null,
+            // Lo que venía de la factura sigue con el renglón al editarlo.
+            ...(entryForm.impuestoUnidad > 0 && parseFloat(entryForm.cost) >= entryForm.impuestoUnidad ? { impuestoUnidad: entryForm.impuestoUnidad } : {}),
+            ...(entryForm.aparteUnidad > 0 ? { aparteUnidad: entryForm.aparteUnidad } : {}),
+            ...(entryForm.deFactura ? { deFactura: entryForm.deFactura } : {}),
             ...((cambiosForm || ofertaForm) ? {
                 cambiosPrecios: {
                     ...(cambiosForm ? { priceRanges: cambiosForm.priceRanges, presentaciones: cambiosForm.presentaciones || [], nuevas: cambiosForm.nuevas || [] } : {}),
@@ -620,6 +629,9 @@ const Purchases = () => {
             expiryDate: itemToEdit.expiryDate || '',
             batchNumber: itemToEdit.batchNumber || '',
             codigoProveedor: itemToEdit.codigoProveedor || '',
+            impuestoUnidad: itemToEdit.impuestoUnidad || 0,
+            aparteUnidad: itemToEdit.aparteUnidad || 0,
+            deFactura: itemToEdit.deFactura || null,
         });
         setTrioFijados(['cost', 'quantity']);
 
@@ -673,7 +685,7 @@ const Purchases = () => {
             supplierName: supplier ? supplier.name : 'Unknown',
             invoiceNumber: invoiceData.invoiceNumber,
             date: invoiceData.date,
-            total: invoiceItems.reduce((sum, item) => sum + item.total + (item.total * (item.tax / 100)), 0),
+            total: totalesDeCompra(invoiceItems).total,
             items: invoiceItems,
             isCredit: invoiceData.isCredit,
             creditDays: invoiceData.creditDays ? parseInt(invoiceData.creditDays) : null,
@@ -761,9 +773,10 @@ const Purchases = () => {
         setIsProductModalOpen(false);
     };
 
-    const subtotal = invoiceItems.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
-    const taxAmount = invoiceItems.reduce((sum, item) => sum + ((parseFloat(item.total) || 0) * ((parseFloat(item.tax) || 0) / 100)), 0);
-    const totalAmount = subtotal + taxAmount;
+    // El IVA no se cobra sobre el impuesto adicional que va dentro del costo (ver pedidoFactura.js).
+    const { subtotal, impuestos: impuestosEnCosto, aparte: pagadoAparte, iva: taxAmount, total: totalAmount } = totalesDeCompra(invoiceItems);
+    const otrosDeLaFactura = [['Impuesto adicional', impuestosEnCosto], ['Otros cobros', pagadoAparte]].filter(([, m]) => m > 0);
+    const redondo = (n) => n.toLocaleString(undefined, { maximumFractionDigits: 0 });
     // Lo que se paga al guardar: al contado, todo; a crédito, el abono inicial.
     const pagadoAlGuardar = invoiceData.isCredit ? (parseFloat(invoiceData.deposit) || 0) : totalAmount;
     // Al contado, el método filtra las cuentas; el abono de una compra a crédito no
@@ -1224,12 +1237,12 @@ const Purchases = () => {
                         navegación de Android. */}
                     <div className="fixed bottom-0 left-0 right-0 z-50 bg-[var(--color-surface)] border-t border-[var(--glass-border)] px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
                         <div className="flex items-center justify-between text-xs mb-1.5">
-                            <span className="text-[var(--color-text-muted)]">Subtotal ${subtotal.toLocaleString()}</span>
-                            <span className="text-green-400">IVA 19% ${taxAmount.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
+                            <span className="text-[var(--color-text-muted)]">Subtotal ${subtotal.toLocaleString()}{otrosDeLaFactura.map(([n, m]) => ` · ${n} $${redondo(m)}`).join('')}</span>
+                            <span className="text-green-400 whitespace-nowrap">IVA 19% ${taxAmount.toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>
                         </div>
                         <div className="flex items-baseline justify-between mb-3">
                             <span className="text-xs text-[var(--color-text-muted)]">Total Factura</span>
-                            <span className="text-2xl font-bold text-[var(--color-primary)] leading-none">${totalAmount.toLocaleString()}</span>
+                            <span className="text-2xl font-bold text-[var(--color-primary)] leading-none">${totalAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
                         </div>
                         {can('purchases.create') && (
                             <AsyncButton
@@ -1740,10 +1753,11 @@ const Purchases = () => {
                                 <div className="flex items-center gap-6">
                                     <div className="text-right">
                                         <div className="text-xs text-[var(--color-text-muted)]">Subtotal (Neto): ${subtotal.toLocaleString()}</div>
+                                        {otrosDeLaFactura.map(([n, m]) => <div key={n} className="text-xs text-[var(--color-text-muted)]">{n}: ${redondo(m)}</div>)}
                                         <div className="text-xs text-green-400">Total IVA: ${taxAmount.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
                                         <div className="text-sm text-[var(--color-text-muted)] mt-1">Total Factura</div>
                                         <div className="text-3xl font-bold text-[var(--color-text)] neon-text">
-                                            ${totalAmount.toLocaleString()}
+                                            ${totalAmount.toLocaleString(undefined, { maximumFractionDigits: 2 })}
                                         </div>
                                     </div>
                                     {can('purchases.create') && (

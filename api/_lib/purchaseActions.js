@@ -12,6 +12,7 @@ import { tienePermiso } from './aiGuards.js';
 import { resolverModelo, bultoSegunModelo } from './modelosFactura.js';
 import { costoDelRenglon, unidadesDelEmpaque, corregirCantidades } from '../../src/lib/cuadreFactura.js';
 import { costosConAprendizaje, dudasPorRenglon } from '../../src/lib/costoFactura.js';
+import { reconstruirFactura, cargosDelPie } from '../../src/lib/columnasFactura.js';
 import { porMarcaYTamano, palabrasClave, tamanosDeFactura, tamanoDeCatalogo } from './marcaTamano.js';
 import { tasaExtra } from '../../src/lib/impuestosProducto.js';
 
@@ -219,7 +220,14 @@ async function supplierOrderSetItemPack(turso, companyId, session, { id, product
     const costo = Math.round(((Number(linea.cost) || 0) / porCaja) * 100) / 100;
     const tasa = Number(linea.taxRate) || 0;
     const costoConIva = Math.round(costo * (1 + tasa / 100));
-    actuales[idx] = { ...linea, quantity: cantidad, cost: costo, costWithTax: costoConIva, total: costoConIva * cantidad };
+    // La plata no cambia. Con impuestos dentro del costo (factura con columna
+    // «Adicional») el total ya viene calculado: el IVA no se cobra sobre ellos.
+    const conImpuestos = linea.impuestosEnCosto?.length || linea.aparte?.length;
+    actuales[idx] = {
+        ...linea, quantity: cantidad, cost: costo,
+        costWithTax: conImpuestos ? Math.round((Number(linea.total) || 0) / cantidad) : costoConIva,
+        total: conImpuestos ? Number(linea.total) || 0 : costoConIva * cantidad,
+    };
 
     const total = actuales.reduce((s, i) => s + (Number(i.total) || 0), 0);
     await turso.execute({
@@ -272,7 +280,23 @@ async function supplierOrderAddItems(turso, companyId, session, { id, items }) {
         if (nuevo.codigoProveedor) linea.codigoProveedor = String(nuevo.codigoProveedor).trim();
         // Fase 3b: el costo de ese renglón tenía una duda; se revisa al pasar a compra.
         if (nuevo.dudaCosto) linea.dudaCosto = String(nuevo.dudaCosto).slice(0, 1000);
+        // Fase 3e: lo que la factura trae por separado en ese renglón.
+        const conceptos = (v) => (Array.isArray(v) ? v.slice(0, 8) : []).map((x) => ({
+            nombre: String(x?.nombre || '').slice(0, 120), monto: Number(x?.monto) || 0,
+            ...(Number(x?.tasa) > 0 ? { tasa: Number(x.tasa) } : {}), ...(x?.columna ? { columna: String(x.columna).slice(0, 60) } : {}),
+            ...(x?.porConfirmar ? { porConfirmar: true } : {}),
+        })).filter((x) => x.nombre && x.monto > 0);
+        const impuestos = conceptos(nuevo.impuestosEnCosto), aparte = conceptos(nuevo.aparte);
+        if (impuestos.length) linea.impuestosEnCosto = impuestos;
+        if (aparte.length) linea.aparte = aparte;
+        // El total exacto de la factura, si viene y es ese renglón (el costo por
+        // unidad está redondeado: por 24 unidades se corre unos pesos).
+        const exacto = Number(nuevo.total) || 0;
         linea.total = bruto * linea.quantity;
+        if (exacto > 0 && Math.abs(exacto - linea.total) <= Math.max(2, linea.quantity) + aparte.reduce((s, x) => s + x.monto * 1.2, 0)) {
+            linea.total = exacto;
+            linea.totalExacto = true;
+        }
 
         // Si el producto ya estaba en el pedido se suma la cantidad, en vez de
         // dejar dos líneas del mismo producto. Se conserva lo que ya tenía (de
@@ -282,13 +306,21 @@ async function supplierOrderAddItems(turso, companyId, session, { id, items }) {
             const previa = fusionados[idx];
             const cantidad = (Number(previa.quantity) || 0) + linea.quantity;
             const renglones = [previa.renglon, linea.renglon].filter(n => Number(n) > 0);
+            // El costo queda el del renglón nuevo para toda la cantidad: los
+            // impuestos de adentro del costo, en la misma proporción.
+            const parte = linea.quantity > 0 ? cantidad / linea.quantity : 1;
+            const escalar = (v) => v?.map((x) => ({ ...x, monto: Math.round(x.monto * parte * 100) / 100 }));
+            const { impuestosEnCosto: _i, aparte: _a, desglose: _d, totalExacto: _t, ...sinConceptos } = previa;
             fusionados[idx] = {
-                ...previa, ...linea,
+                ...sinConceptos, ...linea,
+                ...(linea.impuestosEnCosto ? { impuestosEnCosto: escalar(linea.impuestosEnCosto) } : {}),
+                ...(linea.aparte ? { aparte: escalar(linea.aparte) } : {}),
                 desdeFactura: previa.desdeFactura || linea.desdeFactura,
                 codigoProveedor: previa.codigoProveedor || linea.codigoProveedor,
                 ...(renglones.length ? { renglon: Math.min(...renglones) } : {}),
-                quantity: cantidad, total: bruto * cantidad,
+                quantity: cantidad, total: linea.impuestosEnCosto || linea.aparte ? Math.round(linea.total * parte) : bruto * cantidad,
             };
+            delete fusionados[idx].totalExacto;
         } else {
             fusionados.push(linea);
         }
@@ -315,8 +347,83 @@ async function supplierOrderDelete(turso, companyId, session, { id }) {
         sql: 'DELETE FROM supplier_orders WHERE id = ? AND company_id = ?',
         args: [id, companyId],
     });
+    // La factura reconstruida de ese pedido (0053). Sin la tabla, no hay nada que borrar.
+    try { await turso.execute({ sql: 'DELETE FROM supplier_order_invoices WHERE order_id = ? AND company_id = ?', args: [id, companyId] }); }
+    catch (e) { if (!/no such table/i.test(String(e?.message || e))) throw e; }
     await auditLog(turso, companyId, session, 'DELETE', 'SUPPLIER_ORDER', { id });
     return { success: true };
+}
+
+/**
+ * La factura de un pedido, tal como venía en el papel (Fase 3e): columnas del
+ * proveedor, celdas y resumen. `factura: null` si el pedido no nació de una foto
+ * o es de antes de la 0053.
+ */
+async function supplierOrderFactura(turso, companyId, session, { id }) {
+    if (!id) return { success: false, error: 'Falta id' };
+    try {
+        const f = (await turso.execute({
+            sql: 'SELECT data FROM supplier_order_invoices WHERE order_id = ? AND company_id = ?', args: [Number(id), companyId],
+        })).rows[0];
+        return { success: true, factura: f ? JSON.parse(f.data) : null };
+    } catch (e) {
+        if (/no such table/i.test(String(e?.message || e))) return { success: true, factura: null };
+        throw e;
+    }
+}
+
+/** Guarda la factura reconstruida de un pedido recién creado. Si no se puede, el pedido queda igual. */
+export async function guardarFacturaDelPedido(turso, companyId, { pedidoId, modeloId = null, factura }) {
+    if (!pedidoId || !factura?.filas?.length) return false;
+    try {
+        await turso.execute({
+            sql: 'INSERT OR REPLACE INTO supplier_order_invoices (order_id, company_id, model_id, data, created_at) VALUES (?, ?, ?, ?, ?)',
+            args: [Number(pedidoId), companyId, modeloId, JSON.stringify(factura), nowIso()],
+        });
+        return true;
+    } catch (e) {
+        if (!/no such table/i.test(String(e?.message || e))) console.error('[factura del pedido]', e.message);
+        return false;
+    }
+}
+
+/** Lo que se dice de un cargo que falta confirmar: con el mismo texto se saca la duda al confirmarlo. */
+const dudaDelCargo = (nombre) => `Falta confirmar si «${nombre}» es parte del costo.`;
+
+/**
+ * La persona confirma si un cargo de la factura («Cargo logístico») es costo.
+ * La plata del pedido no cambia —ya se estaba pagando—: cambia el costo de los
+ * productos que lo traían. En el modelo se confirma aparte (facturaModelo.columna).
+ */
+async function supplierOrderCargo(turso, companyId, session, { id, columna, esCosto }) {
+    if (!id || !columna) return { success: false, error: 'Faltan datos' };
+    const row = (await turso.execute({
+        sql: 'SELECT items, status, total_amount FROM supplier_orders WHERE id = ? AND company_id = ?', args: [id, companyId],
+    })).rows[0];
+    if (!row) return { success: false, error: 'Pedido no encontrado' };
+    if (row.status === 'received') return { success: false, error: 'El pedido ya fue recibido' };
+    let items = [];
+    try { items = JSON.parse(row.items) || []; } catch { items = []; }
+    items = items.map((i) => {
+        const suyo = (i.aparte || []).filter((x) => x.porConfirmar && x.columna === columna);
+        if (!suyo.length) return i;
+        const q = Number(i.quantity) || 0;
+        const resto = i.aparte.filter((x) => !suyo.includes(x));
+        const quedan = esCosto ? resto : [...resto, ...suyo.map(({ porConfirmar: _p, ...x }) => x)];
+        const { aparte: _a, dudaCosto, ...limpio } = i;
+        const duda = suyo.reduce((t, x) => t.replace(dudaDelCargo(x.nombre), ''), String(dudaCosto || '')).replace(/\s+/g, ' ').trim();
+        const monto = suyo.reduce((s, x) => s + (Number(x.monto) || 0), 0);
+        return {
+            ...limpio,
+            ...(esCosto && q > 0 ? { cost: Math.round(((Number(i.cost) * q + monto) / q) * 100) / 100 } : {}),
+            ...(quedan.length ? { aparte: quedan } : {}),
+            ...(duda ? { dudaCosto: duda } : {}),
+        };
+    });
+    await turso.execute({
+        sql: 'UPDATE supplier_orders SET items = ? WHERE id = ? AND company_id = ?', args: [JSON.stringify(items), id, companyId],
+    });
+    return { success: true, items, total_amount: Number(row.total_amount) || 0 };
 }
 
 // ── Compras ──────────────────────────────────────────────────────
@@ -1278,6 +1385,9 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     // resolvió solo (Map renglón → { productId, seguro, motivo }; ver
     // emparejarConLuna.js). Sin esto, todo como antes.
     elecciones = null,
+    // Fase 3e: la factura tal cual, ya preparada (prepararLectura): sus columnas
+    // con la función de cada una y el resumen recuadro por recuadro.
+    impresa = null,
 }) {
     if (!Array.isArray(lineas) || lineas.length === 0) {
         return { success: false, error: 'La factura no trae renglones' };
@@ -1327,9 +1437,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     // renglón, para revisarlo antes de pasar a compra.
     const conAprendizaje = Boolean(modelo?.learning?.productos?.length || modelo?.learning?.impuestos?.length);
     const aprendido = conAprendizaje
-        ? costosConAprendizaje({ lineas, totales, impuestosPie, aprendizaje: modelo.learning, exenta })
+        ? costosConAprendizaje({ lineas, totales, impuestosPie, aprendizaje: modelo.learning, exenta, columnas: impresa?.columnas || null })
         : null;
     const dudaDe = aprendido ? dudasPorRenglon(aprendido) : () => '';
+    const avisosDeLaFactura = avisosDeColumnas({ lineas, impresa, conAprendizaje, partes: modelo?.costParts || [] });
     // Lo que cada renglón lleva de impuestos dentro del costo, para no contarlos
     // dos veces si el producto ya los suma en su ficha.
     const impuestoDelRenglon = new Map();
@@ -1356,6 +1467,16 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             ? Math.round(((fila.noRecuperables || 0) + (fila.pendientes || 0)) * 100) / 100
             : (totalModelo != null && modelo.costParts.includes('adicional') ? Math.max(0, Number(l.adicional) || 0) : 0);
         const dudaCosto = dudaDe(renglon);
+        // Fase 3e: lo que se paga por este renglón y no va en su costo (un
+        // depósito, un impuesto que se recupera, un cargo por confirmar), y el IVA
+        // tal como viene impreso. Con eso el pedido da el total de la factura.
+        const aparte = !fila ? [] : [
+            ...fila.cargos.filter((c) => !c.esCosto).map((c) => {
+                const suyo = (l.cargos || []).find((x) => x.nombre === c.nombre);
+                return { nombre: c.nombre, monto: c.monto, ...(c.columna ? { columna: suyo?.columna || c.nombre } : {}), ...(suyo?.enCosto === 'depende' ? { porConfirmar: true } : {}) };
+            }),
+            ...fila.impuestos.filter((x) => x.recuperable === 'si' && !esElIva(modelo, x.clave)).map((x) => ({ nombre: x.nombre, monto: x.monto })),
+        ];
         const cajaAprendida = aprendido?.renglones[k]?.conocido ? aprendido.renglones[k].unidadesPorCaja : null;
         const sueltas = modelo?.quantityFormat === 'cajas_sueltas' ? Math.max(0, Number(l.sueltas) || 0) : 0;
         const soloSueltas = sueltas > 0 && !(Number(l.cantidad) > 0);
@@ -1419,6 +1540,27 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         const cajaConSueltas = (x) => (Number(x.units_per_box) >= 2 ? Number(x.units_per_box)
             : (unidadesDelEmpaque(l.empaque) || unidadesDelEmpaque(l.descripcion)));
         const totalRenglon = totalModelo ?? costo * cantidad;
+        // Lo que se paga por el renglón, con su IVA: el impreso si es el de esta
+        // base; si no, la tasa. Los otros impuestos no llevan IVA.
+        const totalConIva = (tasa) => {
+            const cargos = aparte.filter((x) => x.columna || x.nombre === 'Flete').reduce((s, x) => s + x.monto, 0);
+            const otros = aparte.reduce((s, x) => s + x.monto, 0) - cargos;
+            const base = totalRenglon - impuestoEnCosto + cargos;
+            const calculado = Math.round(base * tasa / 100);
+            const impreso = Number(l.ivaMonto) || 0;
+            return Math.round(base + impuestoEnCosto + otros + (tasa > 0 && impreso > 0 && Math.abs(impreso - calculado) <= 2 ? impreso : calculado));
+        };
+        const conceptosDe = (yaLoSuma) => {
+            const imps = (fila?.impuestos || []).filter((x) => x.recuperable === 'no' || x.recuperable === 'preguntar')
+                .map((x) => ({
+                    nombre: x.nombre, tasa: x.tasa, monto: x.monto,
+                    ...(/^deducida/.test(x.motivo) ? { deducida: true } : {}),
+                    ...(x.recuperable === 'preguntar' ? { porConfirmar: true } : {}),
+                }));
+            // Si la ficha del producto ya suma ese impuesto, se paga igual pero no va en el costo.
+            const fuera = [...aparte, ...(yaLoSuma ? imps.map(({ nombre, monto }) => ({ nombre, monto })) : [])];
+            return { ...(imps.length && !yaLoSuma ? { impuestosEnCosto: imps } : {}), ...(fuera.length ? { aparte: fuera } : {}) };
+        };
         // Cómo entraría ese producto si la persona lo elige: «1/3» son 9 unidades,
         // «0/3» son 3 (ya vienen en unidades), un pack de 6 son 6. Y sin el
         // impuesto si su ficha ya lo suma (`yaLoSuma`), para no contarlo dos veces.
@@ -1429,7 +1571,11 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             const q = n ? Math.round((cantidad * n + sueltas) * 1000) / 1000 : cantidad;
             const impuesto = yaLoSuma ? 0 : impuestoEnCosto;
             const total = totalRenglon - (yaLoSuma ? impuestoEnCosto : 0);
-            return { cantidad: q, costo: Math.round((total / q) * 100) / 100, impuestoEnCosto: impuesto };
+            const tasa = exenta ? 0 : (l.iva != null ? Number(l.iva) : Number(x.tax_rate) || 0);
+            return {
+                cantidad: q, costo: Math.round((total / q) * 100) / 100, impuestoEnCosto: impuesto,
+                ...(fila ? { total: totalConIva(tasa), ...conceptosDe(yaLoSuma) } : {}),
+            };
         };
         // La caja aprendida, solo si este renglón cuenta cajas.
         const cajaDelRenglon = cajaAprendida >= 2 && modelo?.quantityUnit !== 'unidades' && !soloSueltas ? cajaAprendida : null;
@@ -1570,7 +1716,8 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             // guardaba el neto y el pedido nacido de una foto mostraba un total
             // 19% más bajo que el mismo pedido cargado a mano — y ese número es
             // el que después viaja a Compras.
-            total: costoConIva * cantidad2,
+            // Con lo aprendido, el total exacto del renglón en la factura.
+            total: fila ? totalConIva(tasa) : costoConIva * cantidad2,
             // Se guarda cómo venía en la factura: al revisar en Compras, es lo
             // único que permite darse cuenta de un emparejamiento equivocado.
             desdeFactura: l.descripcion,
@@ -1586,13 +1733,14 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             ...(p.motivoLuna ? { motivoLuna: p.motivoLuna } : {}),
             // Fase 3b: los impuestos que entraron al costo, con su tasa, y lo que
             // hay que revisar antes de pasarlo a compra.
-            ...(fila?.impuestos?.some((x) => x.recuperable === 'no' || x.recuperable === 'preguntar') ? {
-                impuestosEnCosto: fila.impuestos.filter((x) => x.recuperable === 'no' || x.recuperable === 'preguntar')
-                    .map((x) => ({
-                        nombre: x.nombre, tasa: x.tasa, monto: x.monto,
-                        ...(/^deducida/.test(x.motivo) ? { deducida: true } : {}),
-                        ...(x.recuperable === 'preguntar' ? { porConfirmar: true } : {}),
-                    })),
+            // Fase 3e: y lo que se paga aparte del costo.
+            ...conceptosDe(false),
+            // Cada concepto del renglón por separado, como en el papel.
+            ...(fila ? {
+                desglose: {
+                    neto: fila.neto, descuento: fila.descuento || 0, flete: Math.max(0, Number(l.flete) || 0), iva: Number(l.ivaMonto) || 0,
+                    adicional: Math.max(0, Number(l.adicional) || 0), costo: fila.costoCompra ?? fila.costo,
+                },
             } : {}),
             ...(dudaCosto ? { dudaCosto } : {}),
         });
@@ -1618,7 +1766,10 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             if (!(q > 0)) continue;
             it.cost = Math.round(((it.cost * q - impuesto) / q) * 100) / 100;
             it.costWithTax = Math.round(it.cost * (1 + (Number(it.taxRate) || 0) / 100));
-            it.total = it.costWithTax * q;
+            if (it.impuestosEnCosto?.length) {
+                // Se paga igual: sigue en el total del pedido, aparte del costo.
+                it.aparte = [...(it.aparte || []), ...it.impuestosEnCosto.map(({ nombre, monto }) => ({ nombre, monto }))];
+            } else it.total = it.costWithTax * q;
             delete it.impuestosEnCosto;
             impuestoDelRenglon.delete(i);
             enFicha.push({ producto: it.name, impuesto });
@@ -1631,9 +1782,14 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         impuestos: aprendido.impuestos,
         nuevos: aprendido.nuevos,
         dudas: aprendido.dudas.map((d) => ({ ...d, descripcion: d.renglon ? lineas[d.renglon - 1]?.descripcion || '' : null })),
-        avisos: aprendido.avisos,
+        avisos: [...aprendido.avisos, ...avisosDeLaFactura],
         enFicha,
-    } : (enFicha.length ? { estado: 'ok', impuestos: [], nuevos: [], dudas: [], avisos: [], enFicha } : null);
+    } : (enFicha.length || avisosDeLaFactura.length ? { estado: 'ok', impuestos: [], nuevos: [], dudas: [], avisos: avisosDeLaFactura, enFicha } : null);
+    // La factura tal como está en el papel, con las columnas de este proveedor.
+    const facturaImpresa = impresa?.columnas ? {
+        ...reconstruirFactura({ columnas: impresa.columnas, renglones: lineas, pie: impresa.pie, totales }),
+        numero: numeroFactura ? String(numeroFactura).trim() : null, fecha: impresa.fecha || null, modelo: modelo?.name || null,
+    } : null;
 
     // Lo que la pantalla necesita para decir de quién es la factura y, si hace
     // falta, preguntarlo una vez y guardar el RUT.
@@ -1659,7 +1815,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
     } : null;
 
     if (items.length === 0) {
-        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura, modeloFactura, costoAprendido };
+        return { success: false, error: 'Ningún renglón se pudo emparejar con el catálogo', sinEmparejar, proveedorFactura, modeloFactura, costoAprendido, facturaImpresa };
     }
 
     const resumenItems = items.map(i => ({
@@ -1669,8 +1825,18 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         ...(i.impuestosEnCosto ? { impuestos: i.impuestosEnCosto } : {}),
         ...(i.dudaCosto ? { dudaCosto: i.dudaCosto } : {}),
         ...(i.motivoLuna ? { motivoLuna: i.motivoLuna } : {}),
+        ...(i.aparte ? { aparte: i.aparte } : {}),
     }));
-    const total = items.reduce((s, i) => s + i.total, 0);
+    // Con todo cargado y solo pesos de redondeo de diferencia, el total es el impreso.
+    const suma = items.reduce((s, i) => s + i.total, 0);
+    const totalImpreso = Number(totales?.total) || 0;
+    const total = aprendido && !sinEmparejar.length && totalImpreso > 0 && Math.abs(totalImpreso - suma) <= items.length + 1 ? totalImpreso : suma;
+    // Esos pesos quedan en el renglón más grande: los renglones suman el total, y
+    // la compra que nazca de este pedido también.
+    if (total !== suma) {
+        const mayor = items.reduce((a, b) => (b.total > a.total ? b : a));
+        mayor.total = Math.round((mayor.total + total - suma) * 100) / 100;
+    }
     // El neto se calcula aparte solo para poder compararlo contra el neto
     // impreso en la factura: es el control de si entró todo o quedó algo afuera.
     const totalNeto = items.reduce((s, i) => s + i.cost * i.quantity, 0);
@@ -1683,7 +1849,7 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
             numeroFactura: numeroFactura ? String(numeroFactura).trim() : null,
             emparejados: items.length, total, totalNeto, items: resumenItems,
             corregidas, porCaja, sugerencias, sinEmparejar, modeloFactura, modeloDescartado, cajasSinDato,
-            costoAprendido, impuestosEnCosto,
+            costoAprendido, impuestosEnCosto, facturaImpresa,
         };
     }
 
@@ -1739,7 +1905,33 @@ async function supplierOrderFromInvoice(turso, companyId, session, {
         // con el neto impreso.
         costoAprendido,
         impuestosEnCosto,
+        facturaImpresa,
     };
+}
+
+/** ¿Esa clave es la del IVA en lo aprendido? El IVA va en su propia línea. */
+const esElIva = (modelo, clave) => (modelo?.learning?.impuestos || []).some((i) => i.esIva && i.clave === clave);
+
+/**
+ * Lo que la factura trae y no entra en el costo sin que nadie lo haya decidido
+ * (Fase 3e): una columna con montos que no se sabe qué es y, sin un modelo
+ * estudiado, el impuesto adicional impreso en los renglones. Ningún valor se
+ * descarta callado.
+ */
+function avisosDeColumnas({ lineas, impresa, conAprendizaje, partes }) {
+    const plata = (v) => '$' + new Intl.NumberFormat('es-CL', { maximumFractionDigits: 2 }).format(v);
+    const out = [];
+    for (const e of impresa?.sinIdentificar || []) {
+        out.push(`La columna «${e}» trae valores y todavía no se sabe qué función cumple: no se sumó al costo. Está en la factura reconstruida; confírmala en Proveedores → Modelos.`);
+    }
+    for (const x of cargosDelPie(impresa?.pie, lineas)) {
+        out.push(`El resumen cobra ${plata(x.valor)} de «${x.etiqueta}»: va aparte, no en el costo de los productos.`);
+    }
+    if (!conAprendizaje && !partes.includes('adicional')) {
+        const suma = lineas.reduce((s, l) => s + Math.max(0, Number(l?.adicional) || 0), 0);
+        if (suma > 0) out.push(`La factura trae ${plata(suma)} de impuesto adicional en sus productos y no está en el costo: enséñale esta factura a Luna en Proveedores → Modelos.`);
+    }
+    return out;
 }
 
 // Se acuerda de cómo escribe el proveedor un producto.
@@ -1872,6 +2064,8 @@ export const purchaseActions = {
     supplierOrderAddItems,
     supplierOrderSetItemPack,
     supplierOrderDelete,
+    supplierOrderFactura,
+    supplierOrderCargo,
     purchaseCreate,
     purchasesFetch,
     purchaseDetails,

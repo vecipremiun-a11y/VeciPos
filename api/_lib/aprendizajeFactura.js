@@ -51,6 +51,14 @@
 //     un presupuesto por etapa, cada incógnita con su prioridad y UNA pregunta a
 //     la vez; la respuesta es breve y lo detallado va plegado;
 //   · lo de otro tipo de factura del mismo proveedor no se mezcla con esta.
+//
+// Fase 3e (Kevin, 21-dic-2026): «aprender una factura no es solo sumar lo que
+// justo trae la de ejemplo; tiene que saber cada columna». La de ejemplo de Coca
+// Cola traía «Adicional» vacía y Luna anotó que esa factura no cobra impuesto
+// adicional; la siguiente trajo $1.560. Ahora:
+//   · la lectura copia cada renglón celda por celda, con las columnas del papel;
+//   · Luna dice qué función cumple CADA columna y cada recuadro del resumen,
+//     también los que van vacíos: qué trae cuando trae algo y si va en el costo.
 
 import { CAMPOS_RENGLON } from './esquemaColumnas.js';
 import { CANTIDAD_EN, IVA_MODOS } from './modelosFactura.js';
@@ -59,6 +67,7 @@ import {
     CLAVES_TOTAL, UNIDADES_MEDIDA, RECUPERABLE, PRIORIDADES, revisarDocumento, paraVolverAMirar, validarFactura, paraRevisarImpuestos,
     apartarFueraDelTotal, prioridadDe,
 } from '../../src/lib/costoFactura.js';
+import { CAMPOS_COLUMNA, EN_COSTO, columnasDe, normalizarColumnas, usarCeldas } from '../../src/lib/columnasFactura.js';
 import { MODELO } from './lectorFactura.js';
 
 export const ESFUERZO_LECTURA_COMPLETA = 'high';
@@ -113,10 +122,14 @@ export const ESQUEMA_LECTURA_COMPLETA = objeto({
         operacion: S('Qué operación es, con lo que dice el documento: venta afecta, exenta, en Zona Franca, importación…'),
         leyendas: lista(S('Una leyenda, condición o nota impresa, tal cual'), 'Leyendas, condiciones y notas impresas. Sin datos del cliente'),
     }),
+    encabezado: lista(objeto({
+        etiqueta: S('La etiqueta impresa («Fecha», «N°», «Condición de pago»)'),
+        contiene: S('Qué dato trae, sin copiar el valor si es del cliente'),
+    }), 'Los datos generales del documento, fuera de la tabla y del pie. Sin los del cliente'),
     columnas: lista(objeto({
         encabezado: S('El encabezado tal cual'),
         contiene: S('Qué trae la columna, en pocas palabras'),
-    }), 'Las columnas de la tabla de productos, de izquierda a derecha'),
+    }), 'TODAS las columnas de la tabla de productos, de izquierda a derecha, también las que vengan vacías'),
     renglones: lista(objeto({
         codigo: { type: ['string', 'null'], description: 'Código del producto tal cual. null si no hay columna de código' },
         descripcion: S('El texto del producto TAL CUAL'),
@@ -124,11 +137,8 @@ export const ESQUEMA_LECTURA_COMPLETA = objeto({
         ...CAMPOS_RENGLON,
         unidadMedida: S('La unidad impresa en el renglón (CT, SET, UN, KG, CJ…). "" si no hay'),
         empaque: S('El armado del bulto si el renglón lo dice («X06», «1X6», «6X591», «12x5u»). "" si no'),
-        otros: lista(objeto({
-            columna: S('El encabezado de la columna'),
-            valor: N('El número, si es un número'),
-            texto: S('El texto, si no es un número'),
-        }), 'Las columnas del renglón que no tienen campo propio (CIF, documento de ingreso…)'),
+        celdas: lista(S('Lo impreso en la celda, con sus signos («3/0», «1.560»). "" si está vacía'),
+            'El renglón tal como está impreso: una celda por cada columna de `columnas`, en el mismo orden'),
         dudas: lista(S('Qué cifra no se distingue bien y entre qué valores dudas'), 'Lo que no se lee con seguridad. [] si se lee todo'),
     }), 'TODOS los renglones de productos, en el orden impreso'),
     totales: lista(objeto({
@@ -143,6 +153,22 @@ export const ESQUEMA_LECTURA_COMPLETA = objeto({
 
 const FUENTE = objeto({ titulo: S('Título de la página'), url: S('Dirección') });
 
+// Fase 3e: la función de cada columna y de cada recuadro del resumen.
+const ESQUEMA_ESTRUCTURA_COLUMNAS = lista(objeto({
+    encabezado: S('El encabezado, igual que en la lectura'),
+    campo: E(CAMPOS_COLUMNA, 'Qué dato trae. «neto»: el total del renglón ya con descuento (una sola columna). «adicional»: un impuesto distinto del IVA. «cargo»: otro cobro (envases, logística). «informativo»: no entra en las cuentas. «desconocida» solo si de verdad no se puede saber'),
+    enCosto: E(EN_COSTO, '¿Lo que trae es parte del costo del producto? «si»; «no» (se recupera como crédito, o es informativa); «depende» de la empresa'),
+    nombre: S('Si trae un impuesto o un cargo, su nombre («Impuesto adicional a las bebidas analcohólicas (IABA)»). "" si no'),
+    vacia: B('true si en esta factura no trae nada en ningún renglón'),
+    explicacion: S('Qué función cumple y qué hay que hacer cuando trae un valor, en una frase'),
+    fuente: S('Dirección de la fuente, si la investigaste. "" si no'),
+}), 'TODAS las columnas de la lectura, en el mismo orden, también las vacías');
+const ESQUEMA_ESTRUCTURA_PIE = lista(objeto({
+    etiqueta: S('La etiqueta, igual que en la lectura'),
+    clave: E(CLAVES_TOTAL, 'Qué es ese recuadro, o qué sería si trajera un monto. «base»: el monto sobre el que se calcula un impuesto («AFECTO ADICIONAL»), que no es un cobro'),
+    explicacion: S('Qué función cumple, en una frase'),
+}), 'Cada recuadro del resumen (el pie), también los que van sin monto');
+
 export const ESQUEMA_COMPRENSION = objeto({
     mensaje: S('El resumen para la persona, de 1 a 3 frases: qué factura es, si cuadra y lo más importante del costo. Sin contar la investigación ni repetir la tabla. En español de Chile, tuteando, claro y profesional'),
     observaciones: lista(S('Una observación, en una frase'), 'Hasta 3. Solo lo que de verdad importa para el costo y no está en la tabla (un flete que se paga aparte, un número que conviene mirar en el papel). [] si no hay'),
@@ -151,6 +177,8 @@ export const ESQUEMA_COMPRENSION = objeto({
         regimen: S('El régimen tributario que aplica y por qué'),
         explicacion: S('Cómo afecta eso al costo'),
     }),
+    columnas: ESQUEMA_ESTRUCTURA_COLUMNAS,
+    pie: ESQUEMA_ESTRUCTURA_PIE,
     conceptos: lista(objeto({
         nombre: S('El concepto: «CIF TOTAL», «Flete total», «Impuestos adicionales»'),
         dondeAparece: S('Dónde aparece: columna, renglón o recuadro del pie'),
@@ -251,11 +279,12 @@ export const INSTRUCCIONES_LECTURA_COMPLETA = [
     PRIVACIDAD,
     '',
     '`documento`: el tipo (el título tal cual), número, fecha, emisor, su RUT y su giro, la moneda, el país y qué operación es según lo impreso (venta afecta, exenta, en Zona Franca…). En `leyendas`, las condiciones y notas impresas («La entrega se realiza en el andén…»).',
-    '`columnas`: todas las de la tabla de productos, de izquierda a derecha, con el encabezado tal cual y qué trae cada una.',
-    '`renglones`: TODOS los productos, en el orden impreso. Código y descripción tal cual. Cada número en su campo: `precioLista` (precio unitario, con sus decimales), `descuentoPct`, `neto` (el total del renglón, ya con descuento), `flete`, `ivaMonto`, `adicional`; null si la factura no tiene esa columna. Las columnas que no tienen campo propio (CIF, documento de ingreso, códigos aduaneros…) van en `otros` con su encabezado. La unidad impresa (CT, SET, UN, KG) en `unidadMedida`, y el armado del bulto si el renglón lo dice («1X6», «6X591», «X06») en `empaque`.',
+    '`encabezado`: los datos generales que trae el documento fuera de la tabla (fecha, folio, condición de pago…): la etiqueta y qué dato es. No los del cliente.',
+    '`columnas`: TODAS las de la tabla de productos, de izquierda a derecha, con el encabezado tal cual y qué trae cada una. También las que vengan vacías en todos los renglones: existen porque en otras facturas traen datos.',
+    '`renglones`: TODOS los productos, en el orden impreso. Código y descripción tal cual. Cada número en su campo: `precioLista` (precio unitario, con sus decimales), `descuentoPct`, `neto` (el total del renglón, ya con descuento), `flete`, `ivaMonto`, `adicional`; null si la factura no tiene esa columna. Y además, en `celdas`, el renglón tal como está impreso: una celda por cada columna de `columnas`, en el mismo orden, con sus signos; "" si la celda está vacía. Una columna vacía en casi todos los renglones puede traer un monto en uno solo: míralos hasta el último. La unidad impresa (CT, SET, UN, KG) en `unidadMedida`, y el armado del bulto si el renglón lo dice («1X6», «6X591», «X06») en `empaque`.',
     'Los renglones de formulario en blanco no son compras: no los incluyas.',
     'CANTIDAD: cantidad × precio tiene que dar el total del renglón. Si el precio es por kilo, la cantidad son los kilos. Si viene como cajas/sueltas («1/0», «2/3»), las cajas en `cantidad` y las sueltas en `sueltas`.',
-    '`totales`: cada total o subtotal impreso del pie con su etiqueta tal cual, su valor, qué es (`clave`) y en `evidencia` dónde está impreso. «informativo» para lo que no es dinero de esta factura (un CIF en dólares, kilos, bultos). Los recuadros con etiqueta y sin monto van en `vacios`, no en `totales`.',
+    '`totales`: cada total o subtotal impreso del pie con su etiqueta tal cual, su valor, qué es (`clave`) y en `evidencia` dónde está impreso. «informativo» para lo que no es dinero de esta factura (un CIF en dólares, kilos, bultos); «base» para el monto sobre el que se calcula un impuesto («AFECTO ADICIONAL»), que no es un cobro: el impuesto es otro recuadro («I.A.B.A. 10%»). Los recuadros con etiqueta y sin monto van en `vacios`, no en `totales`.',
     'Números chilenos: en los montos el punto separa los miles y la coma los decimales («5.507,62» = 5507.62; «12.363» = 12363). En los porcentajes, la coma es decimal.',
     '',
     'REGLAS DE LECTURA (un número mal ubicado se vuelve un impuesto inventado):',
@@ -301,6 +330,12 @@ export const INSTRUCCIONES_COMPRENSION = [
     'RESPUESTA BREVE. La persona quiere saber cuánto cuesta cada producto, no leer tu investigación: la pantalla muestra la tabla de costos que calcula el sistema y, plegado, lo detallado.',
     '· `mensaje`: 1 a 3 frases. `costo.explicacion`: la cuenta en 1 a 3 frases. `observaciones`: hasta 3, solo lo que importa. `preguntas`: como mucho UNA, y [] si no necesitas nada.',
     '· Normas, fuentes, conceptos e investigaciones van en sus campos (`impuestos`, `conceptos`, `investigaciones`, `fuentes`): no los repitas en `mensaje` ni digas lo mismo en varios campos.',
+    '',
+    'LA ESTRUCTURA COMPLETA. Con esta factura se aprende el formato para leer todas las que vengan, no solo los valores de hoy. En `columnas` va CADA columna de la tabla y en `pie` CADA recuadro del resumen, también los que hoy van vacíos: el proveedor los imprime porque en otras facturas, con otros productos, traen un monto. Di qué dato trae cada uno, qué función cumple en la cuenta y, si es un cobro o un impuesto, si es parte del costo.',
+    '· Que un impuesto venga vacío hoy no significa que esta factura «no lo cobra nunca»: explica qué es y qué pasa cuando trae monto («impuesto adicional a las bebidas: viene impreso en el renglón del producto que lo paga y se suma a su costo»). Aquí sí vale una búsqueda aunque hoy no cambie el costo, si no sabes qué es la columna. Ayúdate con el giro del proveedor y con LO QUE YA SE SABE de sus otros documentos.',
+    '· No supongas por el nombre: «Adicional» puede ser un impuesto o un cargo. Si no lo puedes saber con esta factura, dilo en `explicacion` y pon lo más probable; `enCosto: "depende"` si depende de la empresa.',
+    '· La base de un impuesto («AFECTO ADICIONAL») no es el impuesto («I.A.B.A. 10%»), y no se suma. No cuentes dos veces un cobro que aparece en la columna y en el resumen: es el mismo.',
+    '· Describir una columna vacía no agrega nada a esta factura: en `impuestos` va solo lo que hoy se cobra.',
     '',
     'LO QUE YA SE SABE: lo validado de ESTE MISMO tipo de factura se usa sin volver a investigarlo, salvo que esta factura muestre otra cosa (otro producto, otra tasa, otro formato). Lo de OTROS tipos de factura del mismo proveedor (otro documento, otro régimen) no se aplica a esta: su formato, sus columnas y sus impuestos son de otro documento. Una hipótesis no es conocimiento: lo que no comprobaste no va como verificado.',
     '',
@@ -454,6 +489,7 @@ export function limpiarLectura(j) {
             rutEmisor: txt(d.rutEmisor, 20), giroEmisor: txt(d.giroEmisor, 200), moneda: txt(d.moneda, 20), pais: txt(d.pais, 40),
             operacion: txt(d.operacion, 200), leyendas: arr(d.leyendas, 12).map((x) => txt(x, 300)).filter(Boolean),
         },
+        encabezado: arr(j?.encabezado, 14).map((x) => ({ etiqueta: txt(x?.etiqueta, 60), contiene: txt(x?.contiene, 120) })).filter((x) => x.etiqueta),
         columnas: arr(j?.columnas, 24).map((c) => ({ encabezado: txt(c?.encabezado, 60), contiene: txt(c?.contiene, 160) })).filter((c) => c.encabezado),
         renglones: arr(j?.renglones, 150).map((r) => {
             const out = {
@@ -462,6 +498,7 @@ export function limpiarLectura(j) {
                 cantidad: num(r?.cantidad),
                 unidadMedida: txt(r?.unidadMedida, 20),
                 empaque: txt(r?.empaque, 40),
+                ...(Array.isArray(r?.celdas) ? { celdas: arr(r.celdas, 24).map((x) => txt(x, 80)) } : {}),
                 otros: arr(r?.otros, 8).map((o) => ({ columna: txt(o?.columna, 60), valor: num(o?.valor), texto: txt(o?.texto, 80) })).filter((o) => o.columna),
                 dudas: arr(r?.dudas, 5).map((x) => txt(x, 200)).filter(Boolean),
             };
@@ -492,6 +529,16 @@ export function limpiarComprension(j) {
     return {
         mensaje: String(j?.mensaje ?? '').trim().slice(0, 2500),
         operacion: { tipo: txt(j?.operacion?.tipo, 160), regimen: txt(j?.operacion?.regimen, 400), explicacion: txt(j?.operacion?.explicacion, 600) },
+        // Fase 3e. Las sesiones de antes no la traen: se deduce de los encabezados.
+        ...(Array.isArray(j?.columnas) ? {
+            columnas: arr(j.columnas, 24).map((x) => ({
+                encabezado: txt(x?.encabezado, 60), campo: enumDe(x?.campo, CAMPOS_COLUMNA, 'desconocida'), enCosto: enumDe(x?.enCosto, EN_COSTO, 'depende'),
+                nombre: txt(x?.nombre, 120), vacia: Boolean(x?.vacia), explicacion: txt(x?.explicacion, 300), fuente: txt(x?.fuente, 400),
+            })).filter((x) => x.encabezado),
+        } : {}),
+        ...(Array.isArray(j?.pie) ? {
+            pie: arr(j.pie, 24).map((x) => ({ etiqueta: txt(x?.etiqueta, 80), clave: enumDe(x?.clave, CLAVES_TOTAL, 'informativo'), explicacion: txt(x?.explicacion, 300) })).filter((x) => x.etiqueta),
+        } : {}),
         conceptos: arr(j?.conceptos, 30).map((x) => ({
             nombre: txt(x?.nombre, 120), dondeAparece: txt(x?.dondeAparece, 200), valor: num(x?.valor),
             naturaleza: enumDe(x?.naturaleza, ['precio', 'descuento', 'cargo', 'impuesto', 'informativo', 'otro'], 'otro'),
@@ -599,6 +646,9 @@ export function avanzar(params, r) {
 
     if (p.etapa === 'lectura' || p.etapa === 'revision') {
         const lectura = limpiarLectura(json);
+        // Fase 3e: un número que está en su celda no se pierde aunque su campo
+        // haya quedado vacío.
+        lectura.renglones = usarCeldas(lectura.renglones, normalizarColumnas(lectura.columnas)).lineas;
         if (!lectura.renglones.length) {
             return { final: { success: false, error: 'No encontré una tabla de productos en esa imagen. ¿Es una factura?' } };
         }
@@ -681,6 +731,9 @@ export function conocidoDe(modelos, mismo = null, empresa = []) {
             // Una hipótesis no es conocimiento: solo lo que quedó validado.
             if (a?.estado !== 'validado') continue;
             const partes = [`ESTE MISMO TIPO DE FACTURA («${m.name}»), validado antes con Luna. Úsalo sin volver a investigarlo, salvo que esta factura muestre otra cosa:`];
+            for (const c of columnasDe(a)) {
+                partes.push(`- Columna «${c.encabezado}»: ${c.nombre || c.contiene || c.campo}${c.enCosto === 'si' ? ' (es costo)' : ''}${c.vacia ? ' (iba vacía)' : ''}.${c.explicacion ? ` ${c.explicacion}` : ''}`);
+            }
             for (const r of a.conocimiento?.formato || []) partes.push(`- Formato: ${r}`);
             for (const r of a.conocimiento?.comercial || []) partes.push(`- Comercial: ${r}`);
             for (const r of a.conocimiento?.tributario || []) {

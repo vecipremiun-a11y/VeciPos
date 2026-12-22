@@ -280,11 +280,11 @@ const respuesta = (obj, id = 'resp_1') => ({ id, output_text: JSON.stringify(obj
     const fin = avanzar(tras.params, respuesta(comprensionIA({ extra: { observaciones: ['Si pagaste flete aparte, se puede sumar.'] } }), 'r2'));
     const a = limpiarAprendizaje(fin.final.aprendizaje);
     check('el modelo queda validado', a.estado === 'validado', a.estado);
-    check('el «I.V.A. ($)» apartado se guarda como recuadro vacío', a.pie.some((p) => p.etiqueta === 'I.V.A. ($)' && p.clave === 'vacio'), json(a.pie));
-    check('…y el lector de compras lo sabe', textoParaLeer(a).includes('«I.V.A. ($)» va SIN monto'), textoParaLeer(a));
+    check('el «I.V.A. ($)» apartado se guarda como recuadro vacío', a.pie.some((p) => p.etiqueta === 'I.V.A. ($)' && p.vacio && p.clave === 'iva'), json(a.pie));
+    check('…y el lector de compras lo sabe', /«I\.V\.A\. \(\$\)» es el IVA \(totales\.iva\) \(iba vacío en la de ejemplo\)/.test(textoParaLeer(a)) && textoParaLeer(a).includes('nunca el valor del recuadro vecino'), textoParaLeer(a));
     check('las observaciones se guardan', a.observaciones.length === 1);
     const bien = limpiarAprendizaje(avanzar(avanzar({ etapa: 'lectura', archivo: 'f', proveedor: { name: 'X' } }, respuesta(leidaBien())).params, respuesta(comprensionIA(), 'r2')).final.aprendizaje);
-    check('con la lectura bien hecha, los vacíos también', bien.pie.filter((p) => p.clave === 'vacio').length === 2, json(bien.pie));
+    check('con la lectura bien hecha, los vacíos también', bien.pie.filter((p) => p.vacio).length === 2, json(bien.pie));
 
     // Una sesión guardada antes de la Fase 3c (con el IVA inventado) que sigue conversando.
     const turso = { execute: async () => { throw new Error('sin base en la prueba'); } };

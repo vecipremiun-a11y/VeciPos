@@ -25,6 +25,7 @@ import { bloqueDeModelos, esquemaConModelo, ESQUEMA_MUESTRA, INSTRUCCIONES_MUEST
 import { CAMPOS_RENGLON, ESQUEMA_TOTALES } from './esquemaColumnas.js';
 import { claveModelo } from './modelosFactura.js';
 import { revisarDocumento, paraVolverAMirar, totalesDelLector, costosConAprendizaje } from '../../src/lib/costoFactura.js';
+import { columnasDe, columnasDeLaFactura, usarCeldas, pieDe, pieLeido } from '../../src/lib/columnasFactura.js';
 
 export const MODELO = 'gpt-5.6-luna';
 // Cuánto piensa. 'high' en cada factura; el modelo de un proveedor se arma una
@@ -120,6 +121,34 @@ export const ESQUEMA_IMPUESTOS_PIE = {
     },
 };
 
+// Fase 3e (21-dic-2026): la factura tal cual. Cada renglón va además en celdas,
+// una por columna impresa, y el pie recuadro por recuadro: así se reconstruye en
+// la pantalla con las columnas de ESE proveedor, y un número que está en su celda
+// no se pierde aunque su campo haya quedado vacío.
+export const ESQUEMA_ENCABEZADOS = {
+    type: 'array',
+    description: 'Los encabezados de TODAS las columnas de la tabla de productos, de izquierda a derecha, tal cual están impresos; también las que vengan vacías',
+    items: { type: 'string' },
+};
+export const ESQUEMA_CELDAS = {
+    type: 'array',
+    description: 'El renglón tal como está impreso: una celda por cada columna de `columnas`, en el mismo orden y con los mismos signos ("3/0", "3.111", "5.00"). "" si la celda está vacía',
+    items: { type: 'string' },
+};
+export const ESQUEMA_PIE = {
+    type: 'array',
+    description: 'Cada recuadro del pie de la factura, en orden, con su etiqueta y lo impreso adentro',
+    items: {
+        type: 'object',
+        properties: {
+            etiqueta: { type: 'string', description: 'La etiqueta tal cual ("AFECTO ADICIONAL (=)", "I.A.B.A. 10%")' },
+            texto: { type: 'string', description: 'El monto tal cual está impreso en ESE recuadro ("15.604"). "" si va sin monto' },
+        },
+        required: ['etiqueta', 'texto'],
+        additionalProperties: false,
+    },
+};
+
 /** El esquema de lectura con los números de cada renglón y los totales del pie. */
 export function conColumnas(esquema) {
     const items = esquema.properties.lineas.items;
@@ -127,18 +156,20 @@ export function conColumnas(esquema) {
         ...esquema,
         properties: {
             ...esquema.properties,
+            columnas: ESQUEMA_ENCABEZADOS,
             lineas: {
                 ...esquema.properties.lineas,
                 items: {
                     ...items,
-                    properties: { ...items.properties, ...CAMPOS_RENGLON },
-                    required: [...items.required, ...Object.keys(CAMPOS_RENGLON)],
+                    properties: { celdas: ESQUEMA_CELDAS, ...items.properties, ...CAMPOS_RENGLON },
+                    required: ['celdas', ...items.required, ...Object.keys(CAMPOS_RENGLON)],
                 },
             },
+            pie: ESQUEMA_PIE,
             totales: ESQUEMA_TOTALES,
             impuestosPie: ESQUEMA_IMPUESTOS_PIE,
         },
-        required: [...esquema.required, 'totales', 'impuestosPie'],
+        required: [...esquema.required, 'columnas', 'pie', 'totales', 'impuestosPie'],
     };
 }
 
@@ -146,6 +177,9 @@ export const ESQUEMA_COLUMNAS = conColumnas(ESQUEMA);
 
 export const INSTRUCCIONES_COLUMNAS = [
     '',
+    'LA FACTURA TAL CUAL. Cada proveedor tiene sus propias columnas: en `columnas` van TODOS los encabezados de la tabla, de izquierda a derecha, también los que vengan vacíos (si el modelo guardado los lista, son esos y en ese orden; si la factura trae otro, va igual, en su lugar). En `celdas` va cada renglón como está impreso, una celda por columna; "" si la celda está vacía. En `pie`, cada recuadro del resumen con lo impreso adentro; "" si va sin monto. No muevas un valor a la columna o al recuadro de al lado.',
+    'Una columna vacía en casi todos los renglones puede traer un monto en uno solo (el impuesto adicional de una bebida): mirala renglón por renglón, hasta el último.',
+    '«AFECTO ADICIONAL» es la base sobre la que se calcula el impuesto; el impuesto es otro recuadro («I.A.B.A. 10%», «ILA»). No los confundas ni los sumes.',
     'COLUMNAS IMPRESAS. Además de lo anterior, copiá cada número del renglón en su campo, TAL CUAL está impreso: `precioLista`, `descuentoPct`, `neto` (el total del renglón con el descuento), `flete`, `ivaMonto` y `adicional`. No hagas cuentas con ellos ni los cambies de columna: si la factura no tiene esa columna, null. Con esos números el sistema calcula el costo.',
     'Si la cantidad viene como cajas/sueltas ("1/0", "2/3"), en `cantidad` van las cajas y en `sueltas` las unidades sueltas.',
     'TOTALES: copiá en `totales` los del pie de la factura (TOTAL LISTA, DESCUENTOS, FLETES, NETO, IVA, ADICIONAL o ILA, TOTAL); null los que no aparecen. Con ellos el sistema revisa que la lectura cuadre.',
@@ -267,8 +301,9 @@ const plata = (v) => '$' + new Intl.NumberFormat('es-CL', { maximumFractionDigit
  * cuentan: el lector deja afuera fletes y envases, y la suma no tiene por qué
  * dar. El total a pagar nunca cuenta: con depósito de envases no da y está bien.
  */
-export function queVolverAMirar(leido, modelos = []) {
-    if (!leido?.lineas?.length) return [];
+export function queVolverAMirar(leidoTalCual, modelos = []) {
+    if (!leidoTalCual?.lineas?.length) return [];
+    const leido = prepararLectura(leidoTalCual, modelos);
     const totales = totalesDelLector(leido.totales, leido.impuestosPie);
     const rev = revisarDocumento({ renglones: leido.lineas, totales });
     const clave = String(leido.modelo || '').trim().toUpperCase();
@@ -277,19 +312,58 @@ export function queVolverAMirar(leido, modelos = []) {
     const sumas = a ? rev.controles.filter((c) => c.nivel === 'error' && c.clave !== 'total') : [];
     const obs = paraVolverAMirar({ ...rev, controles: sumas, dudas: [] });
     if (a?.impuestos?.length) {
-        const m = costosConAprendizaje({ lineas: rev.lineas, totales: leido.totales, impuestosPie: leido.impuestosPie, aprendizaje: a, exenta: modelo.taxMode === 'exenta' });
-        const todosConocidos = !m.nuevos.some((n) => n.estado !== 'deducido');
+        const m = costosConAprendizaje({ lineas: rev.lineas, totales: leido.totales, impuestosPie: leido.impuestosPie, aprendizaje: a, exenta: modelo.taxMode === 'exenta', columnas: leido.columnasFactura });
+        const todosConocidos = !m.nuevos.some((n) => !['deducido', 'impreso'].includes(n.estado));
         for (const i of m.impuestos) {
             if (i.impreso == null && i.repartido > 0) {
                 obs.push(`No copiaste el total de «${i.nombre}» del pie. Repartido con la tasa de cada producto da ${plata(i.repartido)}: buscalo y copialo tal cual en impuestosPie y en totales.adicional.`);
+            } else if (!i.ok && i.metodo === 'impreso') {
+                obs.push(`La columna del impuesto adicional suma ${plata(i.repartido)} y el resumen dice ${plata(i.impreso)}. Volvé a mirar esa columna en cada renglón, hasta el último, y el total del impuesto.`);
             } else if (!i.ok && todosConocidos) {
                 obs.push(`«${i.nombre}» repartido con la tasa aprendida de cada producto da ${plata(i.repartido)} y en el pie copiaste ${plata(i.impreso)}. Volvé a mirar ese total y el total a pagar, dígito por dígito.`);
             }
         }
     }
+    // El resumen cobra un impuesto adicional, la factura tiene su columna y ningún
+    // renglón trae el monto: casi siempre es una celda que se pasó por alto.
+    const columna = (leido.columnasFactura || []).find((c) => c.campo === 'adicional');
+    const cobrado = (leido.impuestosPie || []).reduce((s, x) => s + (Number(x?.valor) || 0), 0);
+    if (columna && cobrado > 0 && !leido.lineas.some((l) => Number(l?.adicional) > 0)) {
+        obs.push(`El resumen cobra ${plata(cobrado)} de impuesto adicional y no copiaste ningún monto en la columna «${columna.encabezado}». Mirala renglón por renglón: ¿cuál lo trae?`);
+    }
     const neto = (a?.pie || []).find((x) => x.clave === 'neto');
     if (neto && leido.totales?.neto == null) obs.push(`No copiaste el neto del pie: en esta factura es «${neto.etiqueta}». Va en totales.neto.`);
     return obs;
+}
+
+/** El modelo que la IA dijo usar, entre los que tuvo a la vista. */
+const modeloElegido = (leido, modelos) => {
+    const clave = String(leido?.modelo || '').trim().toUpperCase();
+    return clave ? (modelos || []).find((m) => claveModelo(m) === clave) || null : null;
+};
+
+/**
+ * La lectura lista para las cuentas (Fase 3e): cada columna con la función que
+ * se aprendió de ella, y los números que estaban en su celda, en su campo.
+ *
+ * Agrega `columnasFactura` (las de esta factura; `nueva` las que el modelo no
+ * tenía), `pieFactura` (el resumen con la función de cada recuadro) y
+ * `sinIdentificar` (columnas con montos que no se sabe qué son). Lo que averiguó
+ * Luna de una columna nueva viene en `leido.columnasEstudiadas`. Se puede llamar
+ * más de una vez.
+ */
+export function prepararLectura(leido, modelos = []) {
+    if (!leido?.lineas?.length || !leido.columnas) return leido;
+    const m = modeloElegido(leido, modelos);
+    const columnas = columnasDeLaFactura(leido.columnas, m ? columnasDe(m.learning, m.columns) : [], leido.columnasEstudiadas);
+    const u = usarCeldas(leido.lineas, columnas);
+    return {
+        ...leido,
+        lineas: u.lineas,
+        columnasFactura: columnas,
+        pieFactura: pieLeido(leido.pie, pieDe(m?.learning)),
+        sinIdentificar: u.sinIdentificar,
+    };
 }
 
 /** El pedido para la segunda mirada: sigue la lectura anterior, con lo que hay que revisar. */

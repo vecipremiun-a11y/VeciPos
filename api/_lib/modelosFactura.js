@@ -44,7 +44,12 @@ import { tienePermiso } from './aiGuards.js';
 import { CAMPOS_RENGLON, ESQUEMA_TOTALES } from './esquemaColumnas.js';
 import { rutsDe, formatoRut, rutsPropios, proveedoresConRut } from './proveedorFactura.js';
 import { partesValidas, unidadesDelEmpaque, FORMATOS_CANTIDAD, PARTES_COSTO } from '../../src/lib/cuadreFactura.js';
-import { validarFactura, textoParaLeer, CLAVES_TOTAL } from '../../src/lib/costoFactura.js';
+import {
+    validarFactura, textoParaLeer, columnasDeLaSesion, CLAVES_TOTAL, VACIO_DE_ANTES, VACIO_EN_EL_EJEMPLO,
+} from '../../src/lib/costoFactura.js';
+import {
+    columnasDe, pieDe, claveDePie, conservarColumnas, aprenderDeLaFactura, reconstruirFactura, EN_COSTO,
+} from '../../src/lib/columnasFactura.js';
 
 export const CANTIDAD_EN = ['renglon', 'cajas', 'unidades'];
 export const IVA_MODOS = ['renglon', 'exenta'];
@@ -109,6 +114,10 @@ export function limpiarEjemplo(filas) {
 }
 
 const TOPE_APRENDIZAJE = 60_000;
+/** Renglones de la factura de ejemplo que se guardan para la vista previa. */
+const TOPE_VISTA = 12;
+/** Cambios de la estructura que se muestran en el modelo (las copias enteras van en el historial). */
+const TOPE_CAMBIOS = 20;
 const lista = (v, max) => (Array.isArray(v) ? v.slice(0, max) : []);
 
 /**
@@ -123,6 +132,28 @@ export function limpiarAprendizaje(a) {
     let v = null;
     try { v = validarFactura({ lectura: lect, comprension: c }); } catch { /* datos rotos: queda en revisión */ }
     const renglones = lista(lect.renglones, 150);
+    // Fase 3e: TODAS las columnas con su función, también las que en esta factura
+    // van vacías, y cuánto se sabe de cada una.
+    const leyoBien = ['ok', 'redondeo'].includes(v?.documento?.estado);
+    const evidencia = lect.documento?.numero ? { factura: linea(lect.documento.numero, 40), fecha: linea(lect.documento.fecha, 20) } : null;
+    const columnas = columnasDeLaSesion({ lectura: lect, comprension: c }).map(({ conDatos, deducida: _d, ...x }) => ({
+        ...x,
+        estado: x.campo === 'desconocida' ? 'detectada'
+            : x.campo === 'cargo' && x.enCosto === 'depende' ? 'pendiente'
+                : conDatos && leyoBien ? 'verificada' : (x.fuente ? 'investigada' : 'interpretada'),
+        ...(conDatos && evidencia ? { evidencia } : {}),
+    }));
+    const pieLuna = new Map(lista(c.pie, 24).map((x) => [claveNombre(x?.etiqueta), x]));
+    const recuadro = (etiqueta, clave, vacio) => {
+        const d = pieLuna.get(claveNombre(etiqueta));
+        return {
+            etiqueta: linea(etiqueta, 80),
+            // De un recuadro sin monto se guarda qué sería si lo trajera.
+            clave: vacio ? (CLAVES_TOTAL.includes(d?.clave) && d.clave !== 'informativo' ? d.clave : claveDePie(etiqueta)) : (CLAVES_TOTAL.includes(clave) ? clave : 'informativo'),
+            ...(vacio ? { vacio: true } : {}),
+            ...(linea(d?.explicacion, 300) ? { explicacion: linea(d.explicacion, 300) } : {}),
+        };
+    };
     const productos = lista(c.renglones, 150).map((r) => {
         const l = renglones[Number(r?.renglon) - 1] || {};
         return {
@@ -135,24 +166,31 @@ export function limpiarAprendizaje(a) {
         };
     }).filter((p) => p.descripcion);
     const out = {
-        version: 1,
+        version: 2,
         estado: v?.validado ? 'validado' : 'revision',
         documento: {
             tipo: linea(lect.documento?.tipo, 120), operacion: linea(lect.documento?.operacion, 200),
             moneda: linea(lect.documento?.moneda, 20), pais: linea(lect.documento?.pais, 40),
         },
-        columnas: lista(lect.columnas, 24).map((x) => ({ encabezado: linea(x?.encabezado, 60), contiene: linea(x?.contiene, 160) })),
+        columnas,
+        // Los datos generales del documento (nivel «encabezado»): qué trae, no los valores.
+        encabezado: lista(lect.encabezado, 14).map((x) => ({ etiqueta: linea(x?.etiqueta, 60), contiene: linea(x?.contiene, 120) })).filter((x) => x.etiqueta),
+        // La factura de ejemplo tal cual, para la vista previa del modelo.
+        vista: reconstruirFactura({
+            columnas, renglones: renglones.slice(0, TOPE_VISTA),
+            pie: [
+                ...lista(lect.totales, 24).filter((t) => !t?.apartado).map((t) => ({ etiqueta: linea(t?.etiqueta, 80), valor: numeroONulo(t?.valor), clave: t?.clave })),
+                ...lista(lect.vacios, 12).map((e) => ({ etiqueta: linea(e, 80), texto: '', clave: claveDePie(e) })),
+            ],
+        }),
         // Fase 3b: cómo se llama cada total del pie («TOTAL ($)» es el neto). Sin
         // los montos: es el formato, no esta factura.
         // Fase 3c: los recuadros que van vacíos en este tipo de factura (y el que
         // se apartó porque no entraba en el total), para que el lector no les
         // copie el valor del recuadro vecino.
         pie: [
-            ...lista(lect.totales, 12).map((t) => ({
-                etiqueta: linea(t?.etiqueta, 80),
-                clave: t?.apartado ? 'vacio' : (CLAVES_TOTAL.includes(t?.clave) ? t.clave : 'informativo'),
-            })),
-            ...lista(lect.vacios, 8).map((e) => ({ etiqueta: linea(e, 80), clave: 'vacio' })),
+            ...lista(lect.totales, 16).map((t) => recuadro(t?.etiqueta, t?.clave, Boolean(t?.apartado))),
+            ...lista(lect.vacios, 12).map((e) => recuadro(e, null, true)),
         ].filter((t) => t.etiqueta),
         operacion: c.operacion || null,
         conceptos: lista(c.conceptos, 30),
@@ -174,6 +212,7 @@ export function limpiarAprendizaje(a) {
     };
     // Que no crezca sin límite: primero se acorta la conversación.
     if (JSON.stringify(out).length > TOPE_APRENDIZAJE) out.conversacion = out.conversacion.slice(-6);
+    if (JSON.stringify(out).length > TOPE_APRENDIZAJE) delete out.vista;
     if (JSON.stringify(out).length > TOPE_APRENDIZAJE) out.productos = out.productos.slice(0, 60);
     if (JSON.stringify(out).length > TOPE_APRENDIZAJE) return { ...out, conceptos: [], incognitas: [], conversacion: [] };
     return out;
@@ -203,6 +242,8 @@ export function aprendizajeParaProbar(a) {
             impuestos: lista(x?.impuestos, 6).map(tasa).filter((y) => y.clave && y.tasa != null),
         })).filter((x) => x.descripcion),
         costo: { incluyeFlete: a.costo?.incluyeFlete !== false },
+        columnas: columnasDe(a),
+        pie: pieDe(a),
     };
 }
 
@@ -218,7 +259,7 @@ export function limpiarModelo(m = {}) {
         quantityUnit: CANTIDAD_EN.includes(m.quantityUnit) ? m.quantityUnit : 'renglon',
         taxMode: IVA_MODOS.includes(m.taxMode) ? m.taxMode : 'renglon',
         pricesIncludeTax: Boolean(m.pricesIncludeTax),
-        columns: lineas(m.columns, 600),
+        columns: lineas(m.columns, 900),
         skip: linea(m.skip, 300),
         notes: lineas(m.notes, 800),
         example: limpiarEjemplo(m.example),
@@ -290,9 +331,150 @@ async function list(turso, companyId, session, { supplierId }) {
                   WHERE company_id = ? AND supplier_id = ? ORDER BY id`,
             args: [companyId, prov.id],
         });
-        return { success: true, disponible: true, modelos: r.rows.map(desdeFila) };
+        const modelos = r.rows.map(desdeFila);
+        const vistas = await ultimasFacturas(turso, companyId, modelos.map((m) => m.id));
+        for (const m of modelos) if (vistas.has(m.id)) m.ultimaFactura = vistas.get(m.id);
+        return { success: true, disponible: true, modelos };
     } catch (e) {
         if (sinTabla(e)) return { success: true, disponible: false, modelos: [] };
+        throw e;
+    }
+}
+
+/** La última factura cargada con cada modelo, reconstruida (Fase 3e). Sin la 0053, ninguna. */
+async function ultimasFacturas(turso, companyId, ids) {
+    const out = new Map();
+    if (!ids.length) return out;
+    try {
+        const r = await turso.execute({
+            sql: `SELECT model_id, data FROM supplier_order_invoices WHERE order_id IN (
+                    SELECT MAX(order_id) FROM supplier_order_invoices
+                    WHERE company_id = ? AND model_id IN (${ids.map(() => '?').join(', ')}) GROUP BY model_id)`,
+            args: [companyId, ...ids],
+        });
+        for (const f of r.rows) { try { out.set(Number(f.model_id), JSON.parse(f.data)); } catch { /* una rota no frena la lista */ } }
+    } catch (e) { if (!sinTabla(e)) throw e; }
+    return out;
+}
+
+/**
+ * Guarda lo aprendido de un modelo con su copia anterior en el historial, todo
+ * junto. Sin la tabla (falta la 0053), solo el cambio.
+ */
+async function escribirAprendizaje(turso, companyId, session, fila, learning, { cambio, columnas = undefined }) {
+    const t = ahora();
+    const previo = aprendizajeDeFila(fila.learning);
+    const version = (Number(previo?.versionEstructura) || 1) + 1;
+    const nuevo = {
+        ...learning,
+        versionEstructura: version,
+        cambios: [...lista(previo?.cambios, TOPE_CAMBIOS).slice(-(TOPE_CAMBIOS - 1)), { version, fecha: t, texto: linea(cambio, 400) }],
+    };
+    const actualizar = {
+        sql: `UPDATE supplier_invoice_models SET learning = ?, ${columnas !== undefined ? 'columns_text = ?, ' : ''}updated_at = ? WHERE id = ? AND company_id = ?`,
+        args: [JSON.stringify(nuevo), ...(columnas !== undefined ? [columnas] : []), t, Number(fila.id), companyId],
+    };
+    try {
+        await turso.batch([copiaDelModelo(companyId, session, fila, version - 1, cambio, t), actualizar], 'write');
+    } catch (e) {
+        if (!sinTabla(e)) throw e;
+        await turso.execute(actualizar);
+    }
+    return nuevo;
+}
+
+/** Cómo estaba el modelo antes de un cambio, para el historial. */
+const copiaDelModelo = (companyId, session, fila, version, cambio, t) => ({
+    sql: `INSERT INTO supplier_invoice_model_history (company_id, model_id, version, change_text, learning, columns_text, created_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [companyId, Number(fila.id), version, linea(cambio, 400), fila.learning || null, fila.columns_text || null, session?.uid ?? null, t],
+});
+
+/** Las columnas en texto («Código: código del producto»): lo escrito a mano queda, se suman las nuevas. */
+function textoDeColumnas(columnas, actual) {
+    const lineasDe = new Map(String(actual || '').split('\n').filter(Boolean).map((l) => [claveNombre(l.split(':')[0]), l]));
+    return lineas(columnas.map((c) => lineasDe.get(claveNombre(c.encabezado))
+        || [c.encabezado, c.contiene || c.nombre || c.explicacion].filter(Boolean).join(': ')).join('\n'), 900);
+}
+
+/**
+ * Una factura recién cargada le enseña su estructura al modelo: una columna que
+ * no estaba, o una que se conocía vacía y ahora trae valor. Lo de antes se
+ * mantiene y queda copia. Devuelve los cambios, o [] si no hubo nada nuevo.
+ */
+export async function aprenderEstructura(turso, companyId, session, modelo, { columnas, renglones, pie, factura, fecha, cuadra }) {
+    if (!modelo?.id || !modelo.learning || !columnas?.length) return [];
+    const fila = (await turso.execute({
+        sql: 'SELECT id, learning, columns_text FROM supplier_invoice_models WHERE id = ? AND company_id = ?', args: [modelo.id, companyId],
+    })).rows[0];
+    const a = aprendizajeDeFila(fila?.learning);
+    if (!a) return [];
+    const r = aprenderDeLaFactura({ aprendidas: columnasDe(a, fila.columns_text), pieAprendido: pieDe(a), columnas, renglones, pie, factura, fecha, cuadra });
+    if (!r.cambios.length && !r.comprobadas) return [];
+    await escribirAprendizaje(turso, companyId, session, fila, { ...a, columnas: r.columnas, pie: r.pie }, {
+        cambio: `Factura ${factura || 'sin número'}: ${r.cambios.join(' · ') || 'columnas comprobadas con sus totales'}`,
+        columnas: textoDeColumnas(r.columnas, fila.columns_text),
+    });
+    return r.cambios;
+}
+
+/**
+ * La persona confirma si lo que trae una columna (o un impuesto del resumen) es
+ * parte del costo. `enCosto`: 'si' | 'no' | 'depende' (por confirmar). Vale para
+ * las facturas que se carguen desde ahora.
+ */
+async function columna(turso, companyId, session, { id, encabezado, enCosto, resumen = false }) {
+    if (!(await tienePermiso(turso, session?.uid, companyId, 'suppliers.edit'))) {
+        return { success: false, error: SIN_PERMISO };
+    }
+    if (!EN_COSTO.includes(enCosto)) return { success: false, error: 'Falta decir si es parte del costo.' };
+    try {
+        const fila = (await turso.execute({
+            sql: 'SELECT * FROM supplier_invoice_models WHERE id = ? AND company_id = ?', args: [Number(id), companyId],
+        })).rows[0];
+        const a = aprendizajeDeFila(fila?.learning);
+        if (!a) return { success: false, error: 'Ese modelo ya no existe o no se estudió con Luna.' };
+        const clave = claveNombre(encabezado);
+        const recuperable = { si: 'no', no: 'si', depende: 'preguntar' }[enCosto];
+        const columnas = columnasDe(a, fila.columns_text);
+        let impuestos = lista(a.impuestos, 10);
+        const otros = impuestos.filter((i) => !i.esIva);
+        let nombre = linea(encabezado, 60);
+        if (resumen) {
+            const imp = otros.find((i) => claveNombre(i.etiquetaTotal) === clave) || (otros.length === 1 ? otros[0] : null);
+            if (!imp) return { success: false, error: 'Ese impuesto no está en lo aprendido de este modelo.' };
+            nombre = imp.nombre;
+            impuestos = impuestos.map((i) => (i === imp ? { ...i, recuperable } : i));
+        } else {
+            const c = columnas.find((x) => claveNombre(x.encabezado) === clave);
+            if (!c) return { success: false, error: 'Esa columna no está en el modelo.' };
+            // De una columna que no se sabía qué era, ahora se sabe lo que importa.
+            if (c.campo === 'desconocida' && enCosto !== 'depende') c.campo = enCosto === 'si' ? 'cargo' : 'informativo';
+            Object.assign(c, { enCosto, estado: enCosto === 'depende' ? 'pendiente' : 'verificada' });
+            if (c.campo === 'iva') impuestos = impuestos.map((i) => (i.esIva ? { ...i, recuperable } : i));
+            if (c.campo === 'adicional') impuestos = impuestos.map((i) => (!i.esIva && (i.porRenglonImpreso || otros.length === 1) ? { ...i, recuperable } : i));
+        }
+        const QUE = { si: 'es parte del costo', no: 'no es parte del costo', depende: 'por confirmar si es costo' };
+        const learning = await escribirAprendizaje(turso, companyId, session, fila,
+            { ...a, columnas, impuestos, ...(!resumen && columnas.find((x) => claveNombre(x.encabezado) === clave)?.campo === 'flete' ? { costo: { ...(a.costo || {}), incluyeFlete: enCosto !== 'no' } } : {}) },
+            { cambio: `Confirmado a mano: «${nombre}» ${QUE[enCosto]}` });
+        return { success: true, learning };
+    } catch (e) {
+        if (sinTabla(e)) return { success: false, error: FALTA_MIGRACION };
+        throw e;
+    }
+}
+
+/** Los cambios de un modelo, del más nuevo al más viejo. */
+async function historial(turso, companyId, session, { id }) {
+    try {
+        const r = await turso.execute({
+            sql: 'SELECT version, change_text, created_at FROM supplier_invoice_model_history WHERE company_id = ? AND model_id = ? ORDER BY id DESC LIMIT 50',
+            args: [companyId, Number(id)],
+        });
+        return { success: true, historial: r.rows.map((f) => ({ version: Number(f.version), cambio: f.change_text, fecha: f.created_at })) };
+    } catch (e) {
+        if (sinTabla(e)) return { success: true, historial: [] };
         throw e;
     }
 }
@@ -314,8 +496,9 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
         : (miniaturaValida(modelo.sampleImage) ? modelo.sampleImage : null);
 
     try {
+        // Solo al volver a enseñar un modelo hace falta lo que ya sabía.
         const otros = (await turso.execute({
-            sql: 'SELECT id, name FROM supplier_invoice_models WHERE company_id = ? AND supplier_id = ?',
+            sql: `SELECT id, name${id && m.learning ? ', learning, columns_text' : ''} FROM supplier_invoice_models WHERE company_id = ? AND supplier_id = ?`,
             args: [companyId, prov.id],
         })).rows;
         if (id && !otros.some((o) => Number(o.id) === id)) {
@@ -326,6 +509,22 @@ async function save(turso, companyId, session, { supplierId, modelo = {} }) {
         }
         if (!id && otros.length >= TOPE_POR_PROVEEDOR) {
             return { success: false, error: `Un proveedor puede tener hasta ${TOPE_POR_PROVEEDOR} modelos de factura.` };
+        }
+
+        // Volver a enseñarlo no borra lo que ya se conocía de su estructura: las
+        // columnas y recuadros que esta factura no trae siguen, como opcionales, y
+        // lo aprendido antes queda en el historial (Fase 3e).
+        const previa = id && m.learning ? otros.find((o) => Number(o.id) === id) : null;
+        const previo = previa ? aprendizajeDeFila(previa.learning) : null;
+        if (previo) {
+            m.learning.columnas = conservarColumnas(m.learning.columnas, columnasDe(previo, previa.columns_text));
+            m.learning.pie = conservarPie(m.learning.pie, pieDe(previo));
+            const version = (Number(previo.versionEstructura) || 1) + 1;
+            const cambio = `Se volvió a enseñar${m.learning.columnas.find((c) => c.evidencia)?.evidencia ? ` con la factura ${m.learning.columnas.find((c) => c.evidencia).evidencia.factura}` : ''}`;
+            Object.assign(m.learning, { versionEstructura: version, cambios: [...lista(previo.cambios, TOPE_CAMBIOS).slice(-(TOPE_CAMBIOS - 1)), { version, fecha: ahora(), texto: cambio }] });
+            m.columns = textoDeColumnas(m.learning.columnas, m.columns);
+            try { await turso.execute(copiaDelModelo(companyId, session, previa, version - 1, cambio, ahora())); }
+            catch (e) { if (!sinTabla(e)) throw e; }
         }
 
         // Una factura que no quedó comprendida y validada no se usa al leer:
@@ -401,7 +600,13 @@ async function remove(turso, companyId, session, { id }) {
     }
 }
 
-export const modelosFacturaActions = { list, save, delete: remove };
+export const modelosFacturaActions = { list, save, delete: remove, columna, historial };
+
+/** Los recuadros del resumen que ya se conocían y la factura nueva no trae: siguen, como opcionales. */
+function conservarPie(nuevo, anterior) {
+    const hay = new Set(nuevo.map((x) => claveNombre(x.etiqueta)));
+    return [...nuevo, ...anterior.filter((x) => !hay.has(claveNombre(x.etiqueta))).map((x) => ({ ...x, opcional: true }))].slice(0, 30);
+}
 
 // ── Al leer una factura ──────────────────────────────────────────────────────
 
@@ -515,7 +720,12 @@ export function bloqueDeModelos(modelos, { columnas = false } = {}) {
             }
             if (m.knowledge) {
                 t.push('    Lo que se sabe de estas facturas (investigado y revisado por el comercio):');
-                for (const n of m.knowledge.split('\n')) t.push(`      ${n}`);
+                // Fase 3e: los modelos guardados antes dicen que un recuadro «va SIN
+                // monto en este tipo de factura». Iba sin monto en la de ejemplo.
+                for (const n of m.knowledge.replaceAll(VACIO_DE_ANTES, VACIO_EN_EL_EJEMPLO).split('\n')) t.push(`      ${n}`);
+                for (const c of columnasDe(m.learning, m.columns)) {
+                    if (c.vacia && !m.knowledge.includes(`La columna «${c.encabezado}»`)) t.push(`      La columna «${c.encabezado}» iba vacía en la factura de ejemplo, pero puede traer un monto en otros productos: miralo en cada renglón.`);
+                }
             }
             if (m.example.length) {
                 t.push('    Así se leyeron renglones de una factura de este modelo:');

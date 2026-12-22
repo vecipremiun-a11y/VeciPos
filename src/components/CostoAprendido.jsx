@@ -33,8 +33,8 @@ const CostoAprendido = ({ info, plata }) => {
                 <p key={(i.claves || []).join('+')} className={`flex items-start gap-1.5 text-xs ${i.ok ? 'text-green-400' : 'text-amber-400'}`}>
                     {i.ok ? <BadgeCheck size={14} className="shrink-0 mt-0.5" /> : <AlertTriangle size={14} className="shrink-0 mt-0.5" />}
                     <span className="break-words">
-                        {i.nombre} repartido por producto con lo aprendido
-                        {i.tasas?.length > 0 && ` (${i.tasas.map(pct).join(' y ')})`}: {plata(i.repartido)}
+                        {i.nombre}{i.metodo === 'impreso' ? ', impreso en el renglón de cada producto' : ' repartido por producto con lo aprendido'}
+                        {i.tasas?.length > 0 && !i.nombre.includes('%') && ` (${i.tasas.map(pct).join(' y ')})`}: {plata(i.repartido)}
                         {i.impreso == null
                             ? ' · la factura no muestra el total'
                             : i.ok ? ` · igual al total impreso` : ` · la factura dice ${plata(i.impreso)}`}
@@ -87,7 +87,7 @@ export const ImpuestosDelItem = ({ item, plata }) => (
     <>
         {(item?.impuestos || []).map((x) => (
             <p key={`${x.nombre}-${x.tasa}`} className="text-xs text-[var(--color-text-muted)] break-words">
-                incluye {x.nombre}{x.tasa != null ? ` ${pct(x.tasa)}` : ''} ({plata(x.monto)}){x.deducida ? ' · tasa deducida' : ''}
+                incluye {x.nombre}{x.tasa != null && !x.nombre.includes('%') ? ` ${pct(x.tasa)}` : ''} ({plata(x.monto)}){x.deducida ? ' · tasa deducida' : ''}
             </p>
         ))}
         {item?.dudaCosto && <p className="text-xs text-amber-400">Costo en duda: revísalo</p>}

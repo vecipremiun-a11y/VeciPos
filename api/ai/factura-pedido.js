@@ -59,17 +59,21 @@ import { getSession, isCompanyMember } from '../_lib/guard.js';
 import {
     ritmoExcedido, tieneAppIA, puedeUsarIA, estadoCupo, registrarConsumo, tienePermiso, CUPO_MENSUAL, TOPE_POR_MIN,
 } from '../_lib/aiGuards.js';
-import { supplierOrderFromInvoice, candidatosParaLuna } from '../_lib/purchaseActions.js';
+import { supplierOrderFromInvoice, candidatosParaLuna, guardarFacturaDelPedido } from '../_lib/purchaseActions.js';
+import { columnasPorEstudiar, pedidoColumnas, columnasEstudiadas } from '../_lib/estudiarColumnas.js';
 import { pedidoEmparejar, eleccionesDe, TOPE_RENGLONES } from '../_lib/emparejarConLuna.js';
 import {
     modelosParaLeer, limpiarModelo, claveModelo, propuestaDesdeMuestra, muestraDesdeLectura, rutDeLaMuestra, modelosFacturaActions,
-    aprendizajeParaProbar,
+    aprendizajeParaProbar, aprenderEstructura,
 } from '../_lib/modelosFactura.js';
-import { pedidoLectura, pedidoMuestra, usoDe, busquedasDe, queVolverAMirar, pedidoSegundaMirada } from '../_lib/lectorFactura.js';
+import {
+    pedidoLectura, pedidoMuestra, usoDe, busquedasDe, queVolverAMirar, pedidoSegundaMirada, prepararLectura,
+} from '../_lib/lectorFactura.js';
 import { primerPaso, avanzar, conocidoDe, ARCHIVO } from '../_lib/aprendizajeFactura.js';
 import { apartarFueraDelTotal } from '../../src/lib/costoFactura.js';
 import { rutsDe } from '../_lib/proveedorFactura.js';
 import { cuadrarFactura, corregirCantidades } from '../../src/lib/cuadreFactura.js';
+import { controlesDelAdicional, cargosDelPie } from '../../src/lib/columnasFactura.js';
 
 const MODOS = new Set(['leer', 'modelo', 'corregir', 'probar', 'aprender', 'conversar']);
 // Los modos que van por etapas.
@@ -464,6 +468,22 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
     });
     if (!tomada.rowsAffected) return pendiente;
 
+    // Fase 3d: los renglones que el catálogo no resolvió solo, a Luna. Si no hace
+    // falta o no se puede encargar, se carga la factura (no la frena).
+    const seguirConLosProductos = async (texto) => {
+        let busqueda = null, nr = null;
+        try {
+            busqueda = await paraEmparejar(turso, session, companyId, job, texto);
+            if (busqueda) nr = await openai.responses.create({ ...busqueda.pedido, background: true });
+        } catch (e) { console.error('[ai/factura-pedido] emparejar', e.message); }
+        if (!nr) return { salida: await procesar(turso, session, companyId, job, { ...r, output_text: texto }) };
+        await turso.execute({
+            sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
+            args: [nr.id, JSON.stringify({ ...params, estudiando: false, cobrada: true, emparejando: true, lectura: texto, renglonesLuna: busqueda.renglones }), ahora(), job.id],
+        });
+        return { pendiente: { ...pendiente, etapa: 'emparejar' } };
+    };
+
     let salida;
     try {
         // Se cobra apenas la lectura vuelve, antes de mirar qué trajo (como siempre).
@@ -479,6 +499,13 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
             // como antes: lo que no se emparejó queda para la persona.
             const elecciones = r.status === 'completed' ? eleccionesDe(r.output_text, params.renglonesLuna) : null;
             salida = await procesar(turso, session, companyId, job, { output_text: params.lectura }, elecciones);
+        } else if (params.estudiando) {
+            // Fase 3e: volvió Luna con las columnas que no estaban en el modelo. Si
+            // no terminó, quedan por confirmar: la factura se carga igual.
+            const texto = r.status === 'completed' ? conColumnasEstudiadas(params.lectura, r.output_text, params.columnasNuevas) : params.lectura;
+            const sigue = await seguirConLosProductos(texto);
+            if (sigue.pendiente) return sigue.pendiente;
+            salida = sigue.salida;
         } else if (r.status !== 'completed' && params.primera) {
             // La segunda mirada no terminó: vale la primera lectura.
             salida = await procesar(turso, session, companyId, job, { output_text: params.primera });
@@ -518,21 +545,23 @@ export async function estadoDelTrabajo(turso, session, companyId, trabajo, clien
                 });
                 return { ...pendiente, etapa: 'revision' };
             }
-            // Fase 3d: los renglones que el catálogo no resolvió solo, a Luna. Si
-            // no se puede encargar, se carga como antes (no frena la factura).
-            let busqueda = null, nr = null;
+            // Fase 3e: una columna que el modelo no conocía y que no se explica
+            // sola, a Luna. Si no se puede encargar, queda por confirmar.
+            let estudio = null, nr = null;
             try {
-                busqueda = await paraEmparejar(turso, session, companyId, job, r.output_text);
-                if (busqueda) nr = await openai.responses.create({ ...busqueda.pedido, background: true });
-            } catch (e) { console.error('[ai/factura-pedido] emparejar', e.message); }
+                estudio = await paraEstudiar(turso, companyId, job, r.output_text);
+                if (estudio) nr = await openai.responses.create({ ...estudio.pedido, background: true });
+            } catch (e) { console.error('[ai/factura-pedido] columnas', e.message); }
             if (nr) {
                 await turso.execute({
                     sql: "UPDATE ai_invoice_jobs SET response_id = ?, params = ?, status = 'pendiente', updated_at = ? WHERE id = ?",
-                    args: [nr.id, JSON.stringify({ ...params, cobrada: true, emparejando: true, lectura: r.output_text, renglonesLuna: busqueda.renglones }), ahora(), job.id],
+                    args: [nr.id, JSON.stringify({ ...params, cobrada: true, estudiando: true, lectura: r.output_text, columnasNuevas: estudio.nuevas }), ahora(), job.id],
                 });
-                return { ...pendiente, etapa: 'emparejar' };
+                return { ...pendiente, etapa: 'columnas' };
             }
-            salida = await procesar(turso, session, companyId, job, r);
+            const sigue = await seguirConLosProductos(r.output_text);
+            if (sigue.pendiente) return sigue.pendiente;
+            salida = sigue.salida;
         }
     } catch (e) {
         console.error('[ai/factura-pedido] procesar', e);
@@ -571,6 +600,29 @@ async function segundaMirada(turso, companyId, job, r, params) {
 }
 
 /**
+ * ¿La factura trae una columna que el modelo no conoce y que no se explica con su
+ * nombre ni con los totales? (Fase 3e). Devuelve el pedido para Luna, o null.
+ */
+export async function paraEstudiar(turso, companyId, job, texto) {
+    if (!['leer', 'probar'].includes(job.mode)) return null;
+    let leido;
+    try { leido = JSON.parse(texto); } catch { return null; }
+    if (!leido?.columnas?.length || !leido.lineas?.length) return null;
+    const modelos = job.mode === 'probar' ? [JSON.parse(job.params || '{}').modelo].filter(Boolean) : await modelosParaLeer(turso, companyId);
+    const lista = prepararLectura(leido, modelos);
+    const nuevas = columnasPorEstudiar(lista);
+    if (!nuevas.length) return null;
+    return { pedido: pedidoColumnas({ proveedor: leido.proveedor, leido: lista, nuevas }), nuevas: nuevas.map((c) => c.encabezado) };
+}
+
+/** La lectura, con lo que Luna averiguó de las columnas nuevas. */
+function conColumnasEstudiadas(texto, respuesta, nuevas) {
+    const estudiadas = columnasEstudiadas(respuesta, nuevas);
+    if (!estudiadas.length) return texto;
+    try { return JSON.stringify({ ...JSON.parse(texto), columnasEstudiadas: estudiadas }); } catch { return texto; }
+}
+
+/**
  * ¿Quedaron renglones sin producto que Luna pueda buscar? (Fase 3d). Empareja
  * sin crear nada y, si quedan renglones con candidatos en el catálogo, devuelve
  * el pedido para Luna y lo que se le pasó (para validar lo que elija). null si
@@ -584,9 +636,10 @@ export async function paraEmparejar(turso, session, companyId, job, texto) {
     let modelos = [];
     try { modelos = await modelosParaLeer(turso, companyId); }
     catch (e) { console.error('[ai/factura-pedido] modelos', e.message); }
+    leido = prepararLectura(leido, modelos);
     const sim = await supplierOrderFromInvoice(turso, companyId, session, {
         proveedor: leido.proveedor, rut: leido.rutEmisor || null, lineas: leido.lineas, numeroFactura: leido.numeroFactura,
-        modelos, modeloElegido: leido.modelo || null, totales: leido.totales || null, impuestosPie: leido.impuestosPie || [], simular: true,
+        modelos, modeloElegido: leido.modelo || null, totales: leido.totales || null, impuestosPie: leido.impuestosPie || [], impresa: impresaDe(leido), simular: true,
     });
     const afuera = (sim.sinEmparejar || []).filter((s) => Number(s.cantidad) > 0 && Number(s.costo) > 0).slice(0, TOPE_RENGLONES);
     const renglones = [];
@@ -633,13 +686,23 @@ async function procesar(turso, session, companyId, job, r, elecciones = null) {
  */
 function cuadreDe(leido, { exenta = false, partes = [] } = {}) {
     if (!leido?.totales) return null;
-    return cuadrarFactura({
-        lineas: corregirCantidades(leido.lineas).lineas,
-        totales: leido.totales,
-        exenta,
-        partes,
+    const lineas = corregirCantidades(leido.lineas).lineas;
+    const cuadre = cuadrarFactura({
+        lineas, totales: leido.totales, exenta, partes, otros: cargosDelPie(leido.pieFactura, lineas).reduce((s, x) => s + x.valor, 0),
     });
+    // Fase 3e: el impuesto adicional entre los productos y el resumen (la columna,
+    // su base y su tasa), justo antes del total.
+    const adicional = controlesDelAdicional(lineas, leido.pieFactura);
+    if (!adicional.length) return cuadre;
+    const k = cuadre.controles.findIndex((c) => c.clave === 'total');
+    const controles = [...cuadre.controles];
+    controles.splice(k < 0 ? controles.length : k, 0, ...adicional);
+    return { ...cuadre, controles, estado: cuadre.estado === 'diferencias' || adicional.some((c) => !c.ok) ? 'diferencias' : 'ok' };
 }
+
+/** La factura tal cual, como la necesita el pedido. */
+const impresaDe = (leido) => (leido?.columnasFactura
+    ? { columnas: leido.columnasFactura, pie: leido.pieFactura, sinIdentificar: leido.sinIdentificar, fecha: leido.fecha || null } : null);
 
 /**
  * Con lo aprendido, el costo que se carga lleva los impuestos de cada producto
@@ -655,10 +718,12 @@ function sinControlDeCosto(cuadre, conAprendizaje) {
     return { ...cuadre, controles, estado };
 }
 
-async function procesarLectura(turso, session, companyId, leido, modelos, elecciones = null) {
-    if (!leido?.lineas?.length) {
+async function procesarLectura(turso, session, companyId, leidoTalCual, modelos, elecciones = null) {
+    if (!leidoTalCual?.lineas?.length) {
         return { success: false, error: 'No encontré productos en esa imagen. ¿Es una factura de compra?' };
     }
+    // Fase 3e: cada columna con la función que se aprendió de ella.
+    const leido = prepararLectura(leidoTalCual, modelos);
 
     // ── ¿Esta factura ya se cargó? ───────────────────────────────────────
     //
@@ -685,6 +750,7 @@ async function procesarLectura(turso, session, companyId, leido, modelos, elecci
         totales: leido.totales || null,
         impuestosPie: leido.impuestosPie || [],
         elecciones,
+        impresa: impresaDe(leido),
     });
     const cuadre = sinControlDeCosto(cuadreDe(leido, {
         exenta: resultado.modeloFactura?.iva === 'exenta',
@@ -699,14 +765,42 @@ async function procesarLectura(turso, session, companyId, leido, modelos, elecci
             sinEmparejar: resultado.sinEmparejar || [],
             cuadre,
             costoAprendido: resultado.costoAprendido || null,
+            facturaImpresa: resultado.facturaImpresa || null,
         };
     }
+
+    // Fase 3e: la factura queda guardada con su pedido, y lo que trajo de nuevo
+    // (una columna que no estaba, una que se conocía vacía) se suma al modelo. Nada
+    // de esto frena el pedido, que ya está creado.
+    let novedades = [];
+    try {
+        await guardarFacturaDelPedido(turso, companyId, { pedidoId: resultado.pedidoId, modeloId: resultado.modeloFactura?.id || null, factura: resultado.facturaImpresa });
+        const modelo = resultado.modeloFactura ? modelos.find((m) => m.id === resultado.modeloFactura.id) : null;
+        if (modelo && leido.columnasFactura) {
+            novedades = await aprenderEstructura(turso, companyId, session, modelo, {
+                columnas: leido.columnasFactura, renglones: leido.lineas, pie: leido.pieFactura,
+                factura: leido.numeroFactura, fecha: leido.fecha, cuadra: cuadre?.estado === 'ok',
+            });
+        }
+    } catch (e) { console.error('[ai/factura-pedido] estructura', e.message); }
+    // Los cargos que no se sabe si son costo: se preguntan una vez, con lo que
+    // averiguó Luna. Se contestan en la pantalla de la carga.
+    const preguntas = (leido.columnasFactura || [])
+        .filter((c) => c.campo === 'cargo' && c.enCosto === 'depende')
+        .map((c) => ({
+            columna: c.encabezado, nombre: c.nombre || c.encabezado, explicacion: c.explicacion || '', modeloId: resultado.modeloFactura?.id || null,
+            monto: leido.lineas.reduce((s, l) => s + (l.cargos || []).filter((x) => x.columna === c.encabezado).reduce((t, x) => t + x.monto, 0), 0),
+        })).filter((p) => p.monto > 0);
 
     // El neto impreso contra el neto de lo que entró: si no coinciden, algo
     // quedó afuera y conviene decirlo con números, no solo con una lista.
     // Se compara neto contra neto — el total del pedido va con IVA.
     // Los impuestos que entraron al costo (Fase 3b) no son parte del neto impreso.
-    const diferencia = leido.totalNeto > 0 ? Math.round(leido.totalNeto - (resultado.totalNeto - (resultado.impuestosEnCosto || 0))) : null;
+    // Un cargo que falta confirmar tampoco falta: está en el pedido, aparte. Y unos
+    // pesos de redondeo (hasta uno por renglón) no son un producto que quedó afuera.
+    const porConfirmar = (resultado.items || []).reduce((s, i) => s + (i.aparte || []).filter((x) => x.columna).reduce((t, x) => t + x.monto, 0), 0);
+    const resta = leido.totalNeto > 0 ? Math.round(leido.totalNeto - (resultado.totalNeto - (resultado.impuestosEnCosto || 0) + porConfirmar)) : null;
+    const diferencia = resta != null && !resultado.sinEmparejar?.length && Math.abs(resta) <= leido.lineas.length ? 0 : resta;
 
     return {
         success: true,
@@ -721,15 +815,18 @@ async function procesarLectura(turso, session, companyId, leido, modelos, elecci
         },
         yaCargada,
         cuadre,
+        novedades,
+        preguntas,
     };
 }
 
 /** «Probar el modelo»: cómo quedaría la factura, sin crear nada. */
-async function procesarPrueba(turso, session, companyId, leido, modelo) {
+async function procesarPrueba(turso, session, companyId, leidoTalCual, modelo) {
     if (!modelo) return { success: false, error: 'Falta el modelo que se está probando.' };
-    if (!leido?.lineas?.length) {
+    if (!leidoTalCual?.lineas?.length) {
         return { success: false, error: 'No encontré productos en esa imagen. ¿Es una factura de compra?' };
     }
+    const leido = prepararLectura({ ...leidoTalCual, modelo: claveModelo(modelo) }, [modelo]);
     const resultado = await supplierOrderFromInvoice(turso, companyId, session, {
         proveedor: leido.proveedor,
         rut: leido.rutEmisor || null,
@@ -741,6 +838,7 @@ async function procesarPrueba(turso, session, companyId, leido, modelo) {
         supplierIdForzado: modelo.supplierId,
         totales: leido.totales || null,
         impuestosPie: leido.impuestosPie || [],
+        impresa: impresaDe(leido),
     });
     return {
         success: true,
@@ -754,10 +852,11 @@ async function procesarPrueba(turso, session, companyId, leido, modelo) {
             corregidas: resultado.corregidas || [],
             totalNeto: resultado.totalNeto || 0,
             costoAprendido: resultado.costoAprendido || null,
+            facturaImpresa: resultado.facturaImpresa || null,
             error: resultado.success ? null : resultado.error,
         },
         // ¿La IA lo reconoció sola? Si no, «Cómo se reconoce» no alcanza.
-        reconocido: leido.modelo === claveModelo(modelo),
+        reconocido: leidoTalCual.modelo === claveModelo(modelo),
         cuadre: cuadreDe(leido, { exenta: modelo.taxMode === 'exenta', partes: modelo.costParts }),
     };
 }

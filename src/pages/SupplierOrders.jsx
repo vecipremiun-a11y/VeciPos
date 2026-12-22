@@ -7,6 +7,9 @@ import { Search, Filter, Calendar, Eye, Package, ArrowLeft, Trash2, Share2, Down
 import { toast } from '../lib/toast';
 import AgregarProductoPedidoModal from '../components/AgregarProductoPedidoModal';
 import CargarFacturaModal from '../components/CargarFacturaModal';
+import FacturaReconstruida, { VistasDelPedido } from '../components/FacturaReconstruida';
+import { netoDelRenglon, impuestosEnCostoDe, resumenDelPedido } from '../lib/pedidoFactura';
+import { dataApiCall } from '../lib/dataApi';
 import { cn } from '../lib/utils';
 import { format } from 'date-fns';
 import { es } from 'date-fns/locale';
@@ -15,22 +18,9 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { guardarPdf } from '../lib/descargas';
 
-/**
- * El neto de un renglón: la plata sin IVA, que es la que la factura muestra en
- * su columna VALOR y la que se guarda como costo del producto.
- *
- * Los renglones guardan `cost` (neto) y `total` (con IVA). Los pedidos viejos
- * pueden no tener `cost`, así que ahí el neto se saca del total quitándole la
- * tasa del renglón.
- */
-function netoDeLinea(item) {
-    const cantidad = Number(item?.quantity) || 0;
-    const costo = Number(item?.cost) || 0;
-    if (costo > 0) return costo * cantidad;
-    const total = Number(item?.total) || 0;
-    const tasa = Number(item?.taxRate) || 0;
-    return total / (1 + tasa / 100);
-}
+// El neto de cada renglón y el resumen del pedido viven en lib/pedidoFactura.js:
+// la plata sin IVA, con los otros impuestos (columna «Adicional») por separado.
+const netoDeLinea = netoDelRenglon;
 
 const SupplierOrders = () => {
     const { fetchSupplierOrders, deleteSupplierOrder, suppliers, currentCurrency } = useStore(); // Add deleteSupplierOrder
@@ -46,6 +36,21 @@ const SupplierOrders = () => {
     // Detail Modal State
     const [selectedOrder, setSelectedOrder] = useState(null);
     const [agregandoProducto, setAgregandoProducto] = useState(false);
+    // Fase 3e: la factura de la que nació el pedido, tal como venía en el papel.
+    const [facturaPedido, setFacturaPedido] = useState(null);
+    const [vista, setVista] = useState('factura');       // factura | productos
+    const idAbierto = selectedOrder?.id ?? null;
+    const conFolio = Boolean(selectedOrder?.invoice_number);
+    useEffect(() => {
+        setFacturaPedido(null);
+        setVista('factura');
+        if (!idAbierto || !conFolio) return undefined;
+        let vigente = true;
+        dataApiCall('supplierOrderFactura', { companyId: useStore.getState().activeCompanyId, id: idAbierto })
+            .then((r) => { if (vigente && r?.success) setFacturaPedido(r.factura || null); })
+            .catch(() => { /* sin la factura, el pedido se ve como siempre */ });
+        return () => { vigente = false; };
+    }, [idAbierto, conFolio]);
 
     // Carga de facturas por foto (App Asistente IA)
     const inputFactura = useRef(null);
@@ -122,7 +127,7 @@ const SupplierOrders = () => {
 
         // Items Table
         // Mismo desglose que la pantalla y que la factura: el renglón va neto.
-        const tableColumn = ["Producto", "SKU", "Cant.", "Costo", "Neto"];
+        const tableColumn = ["Producto", "SKU", "Cant.", "Costo", "Neto"];    // el costo incluye el impuesto adicional, si lo lleva
         const tableRows = [];
 
         order.items.forEach(item => {
@@ -144,11 +149,9 @@ const SupplierOrders = () => {
 
         // Totals: neto, IVA y total, como los imprime una factura.
         const finalY = doc.lastAutoTable.finalY + 10;
-        const netoPdf = Math.round((order.items || []).reduce((s, i) => s + netoDeLinea(i), 0));
-        const totalPdf = Number(order.total_amount) || 0;
-        doc.text(`Neto: ${formatCurrency(netoPdf, currentCurrency)}`, 14, finalY);
-        doc.text(`IVA: ${formatCurrency(Math.max(0, Math.round(totalPdf - netoPdf)), currentCurrency)}`, 14, finalY + 6);
-        doc.text(`Total: ${formatCurrency(totalPdf, currentCurrency)}`, 14, finalY + 12);
+        const r = resumenDelPedido(order.items, order.total_amount);
+        [['Neto', r.neto], ...r.impuestos.map((x) => [x.nombre, x.monto]), ...r.aparte.map((x) => [x.nombre, x.monto]), ['IVA', r.iva], ['Total', r.total]]
+            .forEach(([nombre, monto], i) => doc.text(`${nombre}: ${formatCurrency(monto, currentCurrency)}`, 14, finalY + i * 6));
 
         // Save
         guardarPdf(doc, `Pedido_${order.id}_${order.supplier_name}.pdf`);
@@ -178,6 +181,7 @@ const SupplierOrders = () => {
                 orderId: order.id,
                 supplierId: order.supplier_id,
                 supplierName: order.supplier_name,
+                invoiceNumber: order.invoice_number || null,
                 items,
             }));
         } catch {
@@ -390,7 +394,7 @@ const SupplierOrders = () => {
             {/* Order Detail Modal */}
             {selectedOrder && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-                    <div className="glass rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden border border-[var(--glass-border)] animate-in zoom-in-50 duration-200">
+                    <div className={`glass rounded-2xl w-full ${facturaPedido && vista === 'factura' ? 'max-w-5xl' : 'max-w-2xl'} max-h-[90vh] flex flex-col overflow-hidden border border-[var(--glass-border)] animate-in zoom-in-50 duration-200`}>
                         {/* Header */}
                         <div className="p-4 border-b border-[var(--glass-border)] bg-[var(--glass-bg)] flex justify-between items-center">
                             <div>
@@ -443,7 +447,17 @@ const SupplierOrders = () => {
                                         </button>
                                     )}
                                 </div>
-                                <div className="overflow-hidden rounded-xl border border-[var(--glass-border)]">
+                                {facturaPedido && (
+                                    <div className="mb-3"><VistasDelPedido vista={vista} onCambiar={setVista} /></div>
+                                )}
+                                {facturaPedido && vista === 'factura' && (
+                                    <FacturaReconstruida
+                                        factura={facturaPedido}
+                                        items={selectedOrder.items}
+                                        plata={(n) => formatCurrency(n, currentCurrency)}
+                                    />
+                                )}
+                                <div className={`overflow-hidden rounded-xl border border-[var(--glass-border)] ${facturaPedido && vista === 'factura' ? 'hidden' : ''}`}>
                                     <table className="w-full text-sm">
                                         <thead className="bg-[var(--glass-bg)]">
                                             <tr>
@@ -459,6 +473,11 @@ const SupplierOrders = () => {
                                                     <td className="p-3">
                                                         <p className="font-medium">{item.name}</p>
                                                         <p className="text-xs text-[var(--color-text-muted)]">{item.sku}</p>
+                                                        {impuestosEnCostoDe(item) > 0 && item.impuestosEnCosto.map((x) => (
+                                                            <p key={x.nombre} className="text-xs text-[var(--color-text-muted)] break-words">
+                                                                El costo incluye {x.nombre}{x.tasa && !x.nombre.includes('%') ? ` ${String(x.tasa).replace('.', ',')} %` : ''}: {formatCurrency(x.monto, currentCurrency)}
+                                                            </p>
+                                                        ))}
                                                     </td>
                                                     <td className="p-3 text-center font-bold">{item.quantity}</td>
                                                     <td className="p-3 text-right text-[var(--color-text-muted)]">{formatCurrency(item.cost, currentCurrency)}</td>
@@ -476,9 +495,7 @@ const SupplierOrders = () => {
                                             total es igual al neto. */}
                                         <tfoot className="bg-[var(--glass-bg)]">
                                             {(() => {
-                                                const neto = (selectedOrder.items || []).reduce((s, i) => s + netoDeLinea(i), 0);
-                                                const total = Number(selectedOrder.total_amount) || 0;
-                                                const iva = Math.max(0, Math.round(total - neto));
+                                                const { neto, impuestos, aparte, iva, total } = resumenDelPedido(selectedOrder.items, selectedOrder.total_amount);
                                                 const tasas = [...new Set((selectedOrder.items || [])
                                                     .map(i => Number(i.taxRate)).filter(t => Number.isFinite(t) && t > 0))];
                                                 const etiquetaIva = tasas.length === 1 ? `IVA ${tasas[0]}%` : 'IVA';
@@ -486,8 +503,14 @@ const SupplierOrders = () => {
                                                     <>
                                                         <tr>
                                                             <td colSpan="3" className="p-3 pb-1 text-right text-[var(--color-text-muted)]">Neto</td>
-                                                            <td className="p-3 pb-1 text-right font-medium">{formatCurrency(Math.round(neto), currentCurrency)}</td>
+                                                            <td className="p-3 pb-1 text-right font-medium">{formatCurrency(neto, currentCurrency)}</td>
                                                         </tr>
+                                                        {[...impuestos, ...aparte].map((x) => (
+                                                            <tr key={x.nombre}>
+                                                                <td colSpan="3" className="px-3 py-1 text-right text-[var(--color-text-muted)] break-words">{x.nombre}</td>
+                                                                <td className="px-3 py-1 text-right font-medium">{formatCurrency(x.monto, currentCurrency)}</td>
+                                                            </tr>
+                                                        ))}
                                                         <tr>
                                                             <td colSpan="3" className="px-3 py-1 text-right text-[var(--color-text-muted)]">{etiquetaIva}</td>
                                                             <td className="px-3 py-1 text-right font-medium">{formatCurrency(iva, currentCurrency)}</td>

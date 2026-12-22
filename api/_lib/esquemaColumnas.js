@@ -14,7 +14,7 @@ export const CAMPOS_RENGLON = {
     neto: NUMERO('Total neto impreso del renglón, ya con el descuento (NETO TOTAL, VALOR, TOTAL, IMPORTE), sin IVA. null si no se lee'),
     flete: NUMERO('Flete impreso en el renglón (FLETE, FLETE TOTAL), en pesos. null si la factura no tiene esa columna'),
     ivaMonto: NUMERO('IVA impreso en el renglón, en pesos (columna I.V.A.). null si la factura no lo desglosa por renglón'),
-    adicional: NUMERO('Impuesto adicional impreso en el renglón, en pesos (ILA, ADICIONAL, IMP. ESPECÍFICO). null si no hay o está vacío'),
+    adicional: NUMERO('Impuesto adicional impreso en el renglón, en pesos (ILA, ADICIONAL, IMP. ESPECÍFICO). Esa columna suele ir vacía en casi todos los renglones y traer un monto en alguno: míralos todos. null si no hay o está vacío'),
 };
 
 const TOTALES = {
@@ -23,7 +23,7 @@ const TOTALES = {
     fletes: NUMERO('TOTAL FLETES. null si no aparece'),
     neto: NUMERO('NETO o TOTAL NETO, sin IVA. null si no aparece'),
     iva: NUMERO('I.V.A. 19 %, en pesos. null si no aparece'),
-    adicional: NUMERO('Impuesto adicional total (ILA, AFECTO ADICIONAL, IMPUESTO ESPECÍFICO), en pesos. null si no aparece o está vacío'),
+    adicional: NUMERO('Impuesto adicional total (I.A.B.A., ILA, IMPUESTO ESPECÍFICO), en pesos. NO es «AFECTO ADICIONAL», que es la base sobre la que se calcula. null si no aparece o está vacío'),
     total: NUMERO('TOTAL a pagar de la factura. null si no aparece'),
 };
 

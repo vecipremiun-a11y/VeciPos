@@ -271,6 +271,8 @@ export default async function handler(req, res) {
             case 'supplierOrderAddItems':
             case 'supplierOrderSetItemPack':
             case 'supplierOrderDelete':
+            case 'supplierOrderFactura':
+            case 'supplierOrderCargo':
             case 'purchaseCreate':
             case 'purchasesFetch':
             case 'purchaseDetails':

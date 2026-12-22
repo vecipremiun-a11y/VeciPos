@@ -26,6 +26,8 @@ const valor = (v) => {
     return Number.isFinite(x) ? x : null;
 };
 const redondear = (v, d = 2) => Math.round(v * 10 ** d) / 10 ** d;
+/** Los cargos con columna propia de un renglón (Fase 3e), en pesos. */
+const cargosDe = (l) => (l?.cargos || []).reduce((s, c) => s + (valor(c?.monto) || 0), 0);
 
 /** Las partes del costo, limpias y en orden fijo. Si hay alguna, el neto va siempre. */
 export function partesValidas(partes) {
@@ -137,9 +139,12 @@ export function calcularRenglones(lineas, { partes = [], formato = 'numero' } = 
  * peso: en la de Coca Cola los IVA de los renglones suman 8.266 y el pie dice
  * 8.268).
  *
+ * `otros`: lo que el resumen cobra aparte (depósito de envases, recargos), para
+ * que el total a pagar también cuadre.
+ *
  * `estado`: 'ok' | 'diferencias' | 'sin_datos' (no trajo con qué comparar).
  */
-export function cuadrarFactura({ lineas = [], totales = null, exenta = false, partes = [], tasa = TASA_IVA } = {}) {
+export function cuadrarFactura({ lineas = [], totales = null, exenta = false, partes = [], tasa = TASA_IVA, otros = 0 } = {}) {
     const ls = Array.isArray(lineas) ? lineas : [];
     const t = totales || {};
     const lista = partesValidas(partes);
@@ -167,7 +172,8 @@ export function cuadrarFactura({ lineas = [], totales = null, exenta = false, pa
             const flete = Math.max(0, valor(l?.flete) || 0);
             const conFlete = (tasa / 100) * (neto + flete);
             const soloNeto = (tasa / 100) * neto;
-            if (Math.abs(iva - conFlete) > 2 && Math.abs(iva - soloNeto) > 2) {
+            const conCargos = conFlete + (tasa / 100) * cargosDe(l);
+            if (Math.abs(iva - conFlete) > 2 && Math.abs(iva - soloNeto) > 2 && Math.abs(iva - conCargos) > 2) {
                 renglones.push({ ...base, tipo: 'iva', esperado: redondear(flete ? conFlete : soloNeto, 0), impreso: iva });
             }
         }
@@ -200,10 +206,14 @@ export function cuadrarFactura({ lineas = [], totales = null, exenta = false, pa
         // compara con el que corresponda.
         const conFlete = sumaNeto + sumaFlete;
         const usaFlete = sumaFlete > 0 && Math.abs(tNeto - conFlete) <= Math.abs(tNeto - sumaNeto);
-        agregar(usaFlete ? 'neto_con_fletes' : 'neto', tNeto, usaFlete ? conFlete : sumaNeto);
+        // Fase 3e: o también con los cargos que traen su propia columna.
+        const cargos = ls.reduce((s, l) => s + cargosDe(l), 0);
+        const elegido = usaFlete ? conFlete : sumaNeto;
+        const usaCargos = cargos > 0 && Math.abs(tNeto - (conFlete + cargos)) < Math.abs(tNeto - elegido);
+        agregar(usaCargos ? 'neto_con_cargos' : usaFlete ? 'neto_con_fletes' : 'neto', tNeto, usaCargos ? conFlete + cargos : elegido);
     }
     if (!exenta && alguno('ivaMonto')) agregar('iva', tIva, suma('ivaMonto'), tol + 1);
-    if (tNeto != null && tTotal != null) agregar('total', tTotal, tNeto + (tIva || 0) + (tAdic || 0), 2);
+    if (tNeto != null && tTotal != null) agregar('total', tTotal, tNeto + (tIva || 0) + (tAdic || 0) + (Number(otros) || 0), 2);
 
     // Lo que se va a cargar como costo, contra el neto del pie.
     let costoCargado = null;
@@ -233,7 +243,12 @@ export const NOMBRE_CONTROL = {
     fletes: 'Fletes',
     neto: 'Neto',
     neto_con_fletes: 'Neto (productos + fletes)',
+    neto_con_cargos: 'Neto (productos + fletes + otros cargos)',
     iva: 'IVA',
     total: 'Total de la factura',
     costo: 'Costo que se carga (sin IVA)',
+    // Fase 3e: el impuesto adicional, entre los productos y el resumen (columnasFactura.js).
+    adicional: 'Impuesto adicional',
+    base_adicional: 'Base del impuesto adicional',
+    tasa_adicional: 'Impuesto adicional = base × tasa',
 };

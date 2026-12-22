@@ -8,6 +8,7 @@ import { leerFacturaConIA, reloj, queHace } from '../lib/lecturaFactura';
 import { formatCurrency } from '../utils/formatCurrency';
 import CuadreFactura from './CuadreFactura';
 import CostoAprendido, { ImpuestosDelItem } from './CostoAprendido';
+import FacturaReconstruida, { VistasDelPedido } from './FacturaReconstruida';
 import { toast } from '../lib/toast';
 import { dataApiCall } from '../lib/dataApi';
 import { formatRut } from '../utils/rutValidation';
@@ -32,6 +33,11 @@ import { formatRut } from '../utils/rutValidation';
 // encontraron; el cuadre, en una línea si da; lo que identificó Luna, con su
 // motivo; y lo que queda por elegir, con la sugerencia de Luna primero. Al
 // engancharlo a mano entra por unidad con la caja aprendida, como los demás.
+//
+// Fase 3e: lo cargado se ve como en el papel —las columnas de ese proveedor, cada
+// número en la suya— con el producto y el costo al lado. Un valor en una columna
+// que hasta hoy venía vacía se destaca, y si un cargo nuevo no se sabe si es
+// costo, se pregunta una vez.
 
 const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
     const { activeCompanyId, currentCurrency, addItemsToSupplierOrder, setItemPackSupplierOrder } = useStore();
@@ -44,6 +50,8 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
     const [aplicandoCaja, setAplicandoCaja] = useState(null);  // id de producto en curso
     const [segundos, setSegundos] = useState(0);         // lo que lleva pensando la IA
     const [etapa, setEtapa] = useState(null);            // 'revision': la segunda mirada
+    const [vista, setVista] = useState('factura');       // factura | productos
+    const [contestando, setContestando] = useState(null); // la columna que se está confirmando
 
     // Evita que una respuesta que llega tarde escriba sobre una pantalla ya
     // cerrada: leer una factura tarda, y el usuario puede cerrar mientras tanto.
@@ -174,7 +182,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
         const tasa = linea.iva != null ? Number(linea.iva) : (Number(candidato.taxRate) || 0);
         // Fase 3d: cómo entra ESE producto (cajas a unidades, sueltas, impuestos)
         // lo dice el servidor, con la misma regla de los que se emparejaron solos.
-        const { cantidad, costo, impuestoEnCosto = 0 } = candidato.entra || linea;
+        const { cantidad, costo, impuestoEnCosto = 0, total: totalExacto, impuestosEnCosto, aparte } = candidato.entra || linea;
         // El IVA no se cobra sobre los otros impuestos que van en el costo.
         const impuestoUnidad = cantidad > 0 ? impuestoEnCosto / cantidad : 0;
         const costWithTax = Math.round((costo - impuestoUnidad) * (1 + tasa / 100) + impuestoUnidad);
@@ -191,6 +199,10 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
             desdeFactura: linea.descripcion,
             codigoProveedor: linea.codigo || null,
             ...(linea.dudaCosto ? { dudaCosto: linea.dudaCosto } : {}),
+            // Fase 3e: el total exacto del renglón y cada concepto por separado.
+            ...(totalExacto ? { total: totalExacto } : {}),
+            ...(impuestosEnCosto ? { impuestosEnCosto } : {}),
+            ...(aparte ? { aparte } : {}),
         }]);
 
         if (!vivo.current) return;
@@ -232,6 +244,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                     desdeFactura: linea.descripcion,
                     cantidad,
                     costo,
+                    ...(impuestosEnCosto ? { impuestos: impuestosEnCosto } : {}),
                     ...(linea.dudaCosto ? { dudaCosto: linea.dudaCosto } : {}),
                 }].sort((a, b) => (Number(a.renglon) || Infinity) - (Number(b.renglon) || Infinity)),
                 // El total lo manda el servidor, que es quien recalculó el pedido.
@@ -255,9 +268,45 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
         avisar.current?.({ pedidoId: resultado.pedidoId });
     };
 
+    // «¿El cargo logístico es parte del costo?»: se contesta una vez. Queda en el
+    // modelo para las próximas facturas y se aplica a los productos de este pedido.
+    const contestar = async (p, esCosto) => {
+        if (contestando) return;
+        setContestando(p.columna);
+        const r = await dataApiCall('supplierOrderCargo', { companyId: activeCompanyId, id: resultado.pedidoId, columna: p.columna, esCosto });
+        const m = r?.success && p.modeloId
+            ? await dataApiCall('facturaModelo.columna', { companyId: activeCompanyId, id: p.modeloId, encabezado: p.columna, enCosto: esCosto ? 'si' : 'no' })
+            : null;
+        if (!vivo.current) return;
+        setContestando(null);
+        if (!r?.success) { toast(r?.error || 'No se pudo guardar la respuesta', 'error'); return; }
+        const porRenglon = new Map((r.items || []).map((i) => [Number(i.renglon), i]));
+        setResultado((prev) => prev && ({
+            ...prev,
+            preguntas: (prev.preguntas || []).filter((x) => x.columna !== p.columna),
+            items: (prev.items || []).map((i) => {
+                const n = porRenglon.get(Number(i.renglon));
+                if (!n) return i;
+                const { dudaCosto: _d, ...resto } = i;
+                return { ...resto, costo: n.cost, ...(n.dudaCosto ? { dudaCosto: n.dudaCosto } : {}) };
+            }),
+            costoAprendido: prev.costoAprendido && {
+                ...prev.costoAprendido,
+                dudas: (prev.costoAprendido.dudas || []).filter((d) => !d.texto.includes(`«${p.nombre}»`)),
+            },
+        }));
+        toast(m && !m.success
+            ? `Listo en este pedido, pero no quedó en el modelo: ${m.error || 'inténtalo desde Proveedores → Modelos'}`
+            : `«${p.nombre}» ${esCosto ? 'se sumó al costo' : 'queda fuera del costo'}${p.modeloId ? '. Las próximas facturas ya lo saben.' : '.'}`, m && !m.success ? 'info' : 'success');
+        avisar.current?.({ pedidoId: resultado.pedidoId });
+    };
+
+    const conFactura = Boolean(resultado?.facturaImpresa?.columnas?.length);
+    const verFactura = conFactura && vista === 'factura';
+
     return createPortal(
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div className="glass rounded-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden border border-[var(--glass-border)] animate-in zoom-in-50 duration-200">
+            <div className={`glass rounded-2xl w-full ${estado === 'listo' && conFactura ? 'max-w-5xl' : 'max-w-2xl'} max-h-[90vh] flex flex-col overflow-hidden border border-[var(--glass-border)] animate-in zoom-in-50 duration-200`}>
 
                 <div className="p-4 border-b border-[var(--glass-border)] bg-[var(--glass-bg)] flex justify-between items-center">
                     <div className="flex items-center gap-2">
@@ -335,6 +384,33 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
 
                             <CuadreBreve cuadre={resultado.cuadre} plata={plata} />
 
+                            {(resultado.preguntas || []).map((p) => (
+                                <div key={p.columna} className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-2 text-sm">
+                                    <p className="font-bold text-amber-400">¿«{p.nombre}» es parte del costo de los productos?</p>
+                                    <p className="text-[var(--color-text)] break-words">
+                                        Esta factura trae una columna nueva, «{p.columna}», con {plata(p.monto)} en total.{p.explicacion ? ` ${p.explicacion}` : ''}
+                                    </p>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button type="button" onClick={() => contestar(p, true)} disabled={Boolean(contestando)} className="min-h-11 px-4 rounded-lg bg-[var(--color-primary)] text-black font-bold text-sm disabled:opacity-40 flex items-center gap-2">
+                                            {contestando === p.columna && <Loader2 size={14} className="animate-spin" />} Sí, sumarlo al costo
+                                        </button>
+                                        <button type="button" onClick={() => contestar(p, false)} disabled={Boolean(contestando)} className="min-h-11 px-4 rounded-lg border border-[var(--glass-border)] text-[var(--color-text)] font-bold text-sm disabled:opacity-40">
+                                            No es costo
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+
+                            {resultado.novedades?.length > 0 && (
+                                <div className="flex gap-3 p-3 rounded-xl bg-violet-500/10 border border-violet-500/30 text-sm">
+                                    <Sparkles size={16} className="text-violet-300 shrink-0 mt-0.5" />
+                                    <div className="min-w-0">
+                                        <p className="font-bold text-violet-300">El modelo aprendió algo nuevo de esta factura</p>
+                                        {resultado.novedades.map((t) => <p key={t} className="text-[var(--color-text)] break-words">· {t}</p>)}
+                                    </div>
+                                </div>
+                            )}
+
                             <CostoAprendido info={resultado.costoAprendido} plata={plata} />
 
                             {resultado.yaCargada && (
@@ -406,8 +482,8 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             )}
 
                             {/* Renglones convertidos solos: las dos pistas coincidían. */}
-                            {(resultado.porCaja?.length > 0) && resultado.porCaja.every((c) => c.porModelo) && (
-                                <Plegable resumen={`Pasados a unidades con la caja del modelo: ${resultado.porCaja.length === 1 ? 'un renglón' : `${resultado.porCaja.length} renglones`}`}>
+                            {(resultado.porCaja?.length > 0) && (conFactura || resultado.porCaja.every((c) => c.porModelo)) && (
+                                <Plegable resumen={`Pasados de cajas a unidades: ${resultado.porCaja.length === 1 ? 'un renglón' : `${resultado.porCaja.length} renglones`}`}>
                                     {resultado.porCaja.map((c, idx) => (
                                         <p key={idx} className="text-[var(--color-text)] break-words">
                                             · {c.producto}: {c.cantidad} × {plata(c.costo)} ({c.unidades} por caja{c.sueltas ? ` + ${c.sueltas} sueltas` : ''})
@@ -415,7 +491,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                     ))}
                                 </Plegable>
                             )}
-                            {(resultado.porCaja?.length > 0) && !resultado.porCaja.every((c) => c.porModelo) && (
+                            {(resultado.porCaja?.length > 0) && !conFactura && !resultado.porCaja.every((c) => c.porModelo) && (
                                 <div className="flex gap-3 p-4 rounded-xl bg-blue-500/10 border border-blue-500/30">
                                     <FileWarning size={20} className="text-blue-400 shrink-0 mt-0.5" />
                                     <div className="text-sm min-w-0">
@@ -441,10 +517,21 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                             )}
 
                             <div>
-                                <h3 className="font-bold text-[var(--color-text)] mb-2">
-                                    Cargado en el pedido ({resultado.items?.length || 0})
-                                </h3>
-                                <div className="overflow-hidden rounded-xl border border-[var(--glass-border)]">
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                                    <h3 className="font-bold text-[var(--color-text)]">
+                                        Cargado en el pedido ({resultado.items?.length || 0})
+                                    </h3>
+                                    {conFactura && <VistasDelPedido vista={vista} onCambiar={setVista} />}
+                                </div>
+                                {verFactura && (
+                                    <>
+                                        <FacturaReconstruida factura={resultado.facturaImpresa} items={resultado.items} sinEmparejar={sinEmparejar} plata={plata} />
+                                        <p className="text-right font-bold text-[var(--color-text)] mt-3">
+                                            Total del pedido: <span className="text-[var(--color-primary)]">{plata(resultado.total)}</span>
+                                        </p>
+                                    </>
+                                )}
+                                <div className={`overflow-hidden rounded-xl border border-[var(--glass-border)] ${verFactura ? 'hidden' : ''}`}>
                                     <table className="w-full text-sm">
                                         <thead className="bg-[var(--glass-bg)]">
                                             <tr>
@@ -489,7 +576,7 @@ const CargarFacturaModal = ({ archivo, onClose, onCreado }) => {
                                                 {/* Los costos de arriba son netos y el total va con
                                                     IVA, igual que en el detalle del pedido. Se aclara
                                                     para que nadie intente multiplicar y no le dé. */}
-                                                <td colSpan="2" className="p-3 text-right font-bold">Total del pedido (con IVA)</td>
+                                                <td colSpan="2" className="p-3 text-right font-bold">Total del pedido (con impuestos)</td>
                                                 <td className="p-3 text-right font-bold text-[var(--color-primary)]">{plata(resultado.total)}</td>
                                             </tr>
                                         </tfoot>
@@ -631,7 +718,7 @@ const ModeloDeLaFactura = ({ resultado, onClose }) => {
                     <FileText size={14} className="shrink-0 mt-0.5" />
                     <span>
                         Leída con el modelo «{m.nombre}» de {m.proveedor}
-                        {m.costosPorModelo > 0 && m.costo?.length > 1 && ` · costo = ${m.costo.map((p) => PARTE[p]).join(' + ')}`}
+                        {m.costosPorModelo > 0 && !m.conAprendizaje && m.costo?.length > 1 && ` · costo = ${m.costo.map((p) => PARTE[p]).join(' + ')}`}
                         {m.ivaEnCero > 0 && ` · IVA en 0 en ${m.ivaEnCero === 1 ? 'un renglón' : `${m.ivaEnCero} renglones`}: la factura es exenta`}
                         {m.conAprendizaje && ' · costo con lo aprendido con Luna'}
                     </span>

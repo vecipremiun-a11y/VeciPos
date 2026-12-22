@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-    X, FileText, Camera, Loader2, Pencil, Trash2, Plus, AlertTriangle, BadgeCheck, Search, FlaskConical, MessageSquareText,
+    X, FileText, Camera, Loader2, Pencil, Trash2, Plus, AlertTriangle, BadgeCheck, Search, FlaskConical, MessageSquareText, Columns3,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { useStore } from '../store/useStore';
@@ -18,6 +18,8 @@ import { formatCurrency } from '../utils/formatCurrency';
 import CuadreFactura from './CuadreFactura';
 import AprendizajeFactura from './AprendizajeFactura';
 import CostoAprendido, { ImpuestosDelItem } from './CostoAprendido';
+import FacturaReconstruida from './FacturaReconstruida';
+import EstructuraFactura from './EstructuraFactura';
 
 // Modelos de factura de un proveedor (Facturas Fase 2, migraciones 0050 y 0051).
 //
@@ -48,6 +50,10 @@ import CostoAprendido, { ImpuestosDelItem } from './CostoAprendido';
 // mientras Luna trabaja, al volver a abrir los modelos del proveedor la pantalla
 // retoma la sesión donde quedó (lecturaFactura.js, sesionAnotada). Y «Probar»
 // aplica lo aprendido: los impuestos de cada producto, comprobados con el pie.
+//
+// Fase 3e, 21-dic-2026: cada modelo muestra la «Estructura de la factura»: todas
+// sus columnas en el orden del papel (también las que vienen vacías), qué función
+// cumple cada una y si va en el costo, con la última factura reconstruida.
 
 const CANTIDAD = { renglon: 'Según cada renglón', cajas: 'En cajas', unidades: 'En unidades sueltas' };
 const FORMATO = { numero: 'Un número', cajas_sueltas: 'Cajas/sueltas (1/0 = 1 caja)' };
@@ -84,7 +90,7 @@ function modeloDesdeSesion(ap, actual = null) {
         quantityFormat: m.formatoCantidad || 'numero',
         taxMode: m.ivaModo || 'renglon',
         pricesIncludeTax: Boolean(m.preciosConIva),
-        columns: (lect.columnas || []).map((x) => `${x.encabezado}: ${x.contiene}`).join('\n').slice(0, 600),
+        columns: (lect.columnas || []).map((x) => `${x.encabezado}: ${x.contiene}`).join('\n').slice(0, 900),
         skip: m.noCargar || '',
         costParts,
         knowledge: '',
@@ -532,7 +538,7 @@ const ModelosFacturaModal = ({ supplier, onClose, onRutGuardado }) => {
 /** El formulario del modelo, sin lo pesado, para retomar una conversación. */
 const modeloParaAnotar = (m) => {
     if (!m) return null;
-    const { sampleImage: _foto, learning: _aprendido, ...resto } = m;
+    const { sampleImage: _foto, learning: _aprendido, ultimaFactura: _ultima, ...resto } = m;
     return resto;
 };
 
@@ -724,7 +730,7 @@ const FormModelo = ({ form, setForm, proveedor, onConversar, onCambiarLectura, o
                     <p className="text-xs text-[var(--color-text-muted)]">Así queda el modelo para leer las próximas facturas de {proveedor}. Puedes ajustar cada campo.</p>
                 </div>
             )}
-            {!sesion && form.modelo.learning && <AprendidoGuardado learning={form.modelo.learning} />}
+            {!sesion && form.modelo.learning && <AprendidoGuardado modelo={form.modelo} plata={plata} onAprendizaje={(learning) => setForm((f) => f && ({ ...f, modelo: { ...f.modelo, learning } }))} />}
             {form.desdeFoto && !sesion && (
                 <div className="flex gap-3 p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-sm">
                     {form.miniatura && (
@@ -942,7 +948,7 @@ const FormModelo = ({ form, setForm, proveedor, onConversar, onCambiarLectura, o
                 <textarea
                     value={m.columns}
                     onChange={(e) => cambiar('columns', e.target.value)}
-                    maxLength={600}
+                    maxLength={900}
                     rows={4}
                     className="glass-input w-full font-mono text-xs"
                     placeholder={'Ej:\nCÓDIGO: código del producto\nCANT: cajas\nPRECIO: neto por caja'}
@@ -1010,8 +1016,48 @@ const FormModelo = ({ form, setForm, proveedor, onConversar, onCambiarLectura, o
     );
 };
 
+/** La estructura de la factura y su vista previa, del modelo guardado (Fase 3e). */
+const EstructuraGuardada = ({ modelo, plata, onAprendizaje }) => {
+    const { activeCompanyId } = useStore();
+    const [ocupado, setOcupado] = useState(null);
+    const a = modelo.learning || {};
+    const ultima = modelo.ultimaFactura;
+    const factura = ultima || a.vista || null;
+    const confirmar = async (encabezado, enCosto, resumen) => {
+        setOcupado(encabezado);
+        const r = await dataApiCall('facturaModelo.columna', { companyId: activeCompanyId, id: modelo.id, encabezado, enCosto, resumen });
+        setOcupado(null);
+        if (!r?.success) { toast(r?.error || 'No se pudo guardar', 'error'); return; }
+        onAprendizaje?.(r.learning);
+        toast('Guardado. Vale para las facturas que cargues desde ahora.', 'success');
+    };
+    return (
+        <Seccion titulo="Estructura de la factura" icono={Columns3}>
+            <p className="text-xs text-[var(--color-text-muted)]">
+                Todas las columnas que trae este tipo de factura, también las que a veces vienen vacías. En los impuestos y cargos puedes confirmar si son parte del costo.
+            </p>
+            <EstructuraFactura aprendizaje={a} columnasTexto={modelo.columns} onCosto={modelo.id ? confirmar : null} ocupado={ocupado} />
+            {factura?.filas?.length > 0 && (
+                <details className="group" open>
+                    <summary className="min-h-9 cursor-pointer text-xs font-bold text-[var(--color-text)] flex items-center">
+                        {ultima ? `Última factura cargada${ultima.numero ? ` · N° ${ultima.numero}` : ''}` : 'Vista previa, con la factura de ejemplo'}
+                    </summary>
+                    <div className="mt-1"><FacturaReconstruida factura={factura} plata={plata} /></div>
+                </details>
+            )}
+        </Seccion>
+    );
+};
+
 /** Lo que el modelo guardado aprendió con Luna, para verlo al editarlo. */
-const AprendidoGuardado = ({ learning }) => {
+const AprendidoGuardado = ({ modelo, plata, onAprendizaje }) => (
+    <>
+        <ResumenAprendido learning={modelo.learning} />
+        <EstructuraGuardada modelo={modelo} plata={plata} onAprendizaje={onAprendizaje} />
+    </>
+);
+
+const ResumenAprendido = ({ learning }) => {
     const a = learning || {};
     const validado = a.estado === 'validado';
     const impuestos = (a.impuestos || []).filter((i) => !i.esIva);
@@ -1107,6 +1153,7 @@ const ResultadoPrueba = ({ data, plata, onCerrar }) => {
             </p>
             <CuadreFactura cuadre={data.cuadre} plata={plata} />
             <CostoAprendido info={p.costoAprendido} plata={plata} />
+            {p.facturaImpresa && <FacturaReconstruida factura={p.facturaImpresa} items={p.items} sinEmparejar={p.sinEmparejar} plata={plata} />}
             <p className="text-sm text-[var(--color-text)]">
                 {p.emparejados} de {p.renglones} renglones encontraron su producto en tu catálogo.
             </p>
